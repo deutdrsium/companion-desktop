@@ -190,7 +190,7 @@ def test_warmup_cooldown_and_cloud_envelope(rig, observation):
     payload, = observation.requests
     assert payload == {
         "session": REF, "study_id": rig.study.session.study_session_id, "revision": rig.study.session.revision,
-        "nudge_id": payload["nudge_id"], "request_nudge": True,
+        "nudge_id": payload["nudge_id"], "observation_seq": 1, "request_nudge": True,
         "observation": {"app_name": "Code", "window_title": "Example project", "category": "coding",
                         "focus_seconds": 20, "redacted": False},
     }
@@ -200,6 +200,7 @@ def test_warmup_cooldown_and_cloud_envelope(rig, observation):
     observation.tick(1800)
     assert len(observation.requests) == 2
     assert observation.requests[-1]["nudge_id"] != payload["nudge_id"]
+    assert observation.requests[-1]["observation_seq"] == 2
 
 
 def test_redacted_request_cannot_present_a_nudge(rig, observation):
@@ -426,12 +427,32 @@ def test_switch_off_attempts_single_clear_during_pending_observation(rig, observ
     assert observation.cancelled == 1
     assert cleared == {
         "session": original["session"], "study_id": original["study_id"], "revision": original["revision"],
-        "nudge_id": cleared["nudge_id"], "request_nudge": False,
+        "nudge_id": cleared["nudge_id"], "observation_seq": original["observation_seq"] + 1, "request_nudge": False,
         "observation": {"app_name": "", "window_title": "", "category": "redacted",
                         "focus_seconds": 0, "redacted": True},
     }
     assert original["nudge_id"] != cleared["nudge_id"]
     assert observation.reads == reads and not rig.speech
+
+
+def test_observation_sequence_survives_switch_toggle_and_resets_for_new_session(rig, observation):
+    prefs = rig.controller.prefs
+    observation.start()
+    observation.tick(900)
+    prefs.set("study_observation_enabled", False)
+    rig.settle()
+    prefs.set("study_observation_enabled", True)
+    observation.tick(1800)
+    rig.study.end()
+    rig.settle()
+    assert rig.study.start()
+    rig.settle()
+    observation.tick(2700)
+
+    first, cleared, resumed, restarted = observation.requests
+    assert [payload["observation_seq"] for payload in observation.requests] == [1, 2, 3, 1]
+    assert first["study_id"] == cleared["study_id"] == resumed["study_id"] != restarted["study_id"]
+    assert cleared["observation"]["redacted"] and not cleared["request_nudge"]
 
 
 def test_switch_off_does_not_clear_after_authorization_is_lost(rig, observation):

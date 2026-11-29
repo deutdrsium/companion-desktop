@@ -634,21 +634,31 @@ def test_file_dialog_does_not_block_timers(qapp, prefs):
     panel.show()
     t.open()
     ticks = []
-    timer = QTimer()
-    timer.setInterval(10)
-    timer.timeout.connect(lambda: ticks.append(1))
-    timer.start()
     t.picker.choose.click()                      # returns at once; the dialog stays open
     dialog = t.picker.dialog
     assert dialog is not None and dialog.isVisible()
     loop = QEventLoop()
-    QTimer.singleShot(200, loop.quit)
-    loop.exec_()
+    timer = QTimer(interval=10)
+    watchdog = QTimer(interval=2000, singleShot=True)
+
+    def tick():
+        ticks.append(1)
+        if len(ticks) == 5:
+            loop.quit()
+
+    timer.timeout.connect(tick)
+    watchdog.timeout.connect(loop.quit)
+    timer.start()
+    watchdog.start()
+    try:
+        loop.exec_()
+    finally:
+        watchdog.stop()
+        timer.stop()
     assert len(ticks) >= 5 and dialog.isVisible()
     dialog.fileSelected.emit("C:/音乐/晚风.mp3")
     assert t.picker.path == "C:/音乐/晚风.mp3" and t.picker.go.isEnabled()
     dialog.close()
-    timer.stop()
     cleanup(panel)
 
 

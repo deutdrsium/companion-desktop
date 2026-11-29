@@ -199,6 +199,7 @@ class StudyObservation(QObject):
         self.presenting = lambda: False
         self.enabled = False
         self._session = self._task = self._clear_task = None
+        self._observe_seq = 0
         self._next_eligible_at = float("-inf")
         self._presented = self._rejected = self._may_have_summary = False
         self._reset_samples()
@@ -221,6 +222,7 @@ class StudyObservation(QObject):
         session = self.study.session if self.study.state == "active" else None
         if self._session is not session:
             self._session = session
+            self._observe_seq = 0
             self._reset_samples()
             self._next_eligible_at = float("-inf")
             self._rejected = self._may_have_summary = False
@@ -313,10 +315,11 @@ class StudyObservation(QObject):
 
     async def _observe(self, session, observation, *, clearing=False):
         task = asyncio.current_task()
+        self._observe_seq += 1
         nudge_id = uuid4().hex
         payload = {"session": dict(session.binding), "study_id": session.study_session_id,
-                   "revision": session.revision, "nudge_id": nudge_id, "observation": observation,
-                   "request_nudge": not observation["redacted"]}
+                   "revision": session.revision, "nudge_id": nudge_id, "observation_seq": self._observe_seq,
+                   "observation": observation, "request_nudge": not observation["redacted"]}
 
         def pending():
             return task is (self._clear_task if clearing else self._task)
