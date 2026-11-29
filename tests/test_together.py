@@ -1,5 +1,6 @@
 """Listen / watch together UI, driven by a synthetic shared_media (offscreen, no audio, no network)."""
 
+import asyncio
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -248,6 +249,112 @@ def test_turning_off_in_settings_ends_session(qapp, prefs):
     prefs.set("together_enabled", False)
     assert not media.active and not t.active
     cleanup(panel)
+
+
+@pytest.fixture
+def device_together(prefs, tmp_path, monkeypatch):
+    from companion_desktop.client.config import DEFAULTS
+    from companion_desktop.client.controller import Controller
+    from companion_desktop.client.device_backend import DeviceBackend
+    from test_shared_media import REF, MediaHost
+
+    host = MediaHost()
+    monkeypatch.setattr(DeviceBackend, "_end_screen", Mock())
+    monkeypatch.setattr(DeviceBackend, "_shared_media_request", host)
+    backend = DeviceBackend("http://127.0.0.1", "synthetic", DEFAULTS, tmp_path)
+    controller = Controller(Character("测试"), "测试", prefs, backend, device=True)
+    backend.history_ready = True
+    backend.session.session = REF.copy()
+    backend.session._grant = frozenset({"speak"})
+    backend.session._set_capabilities(permissions=["speak"])
+    backend.session._set_connection("connected", generation=REF["generation"])
+    try:
+        yield controller, backend.shared_media, host
+    finally:
+        controller.quitting = True
+        if controller.settings is not None:
+            controller.settings.close()
+        backend.close(0)
+        cleanup(controller.panel)
+
+
+def test_close_to_tray_dismisses_picker_and_releases_system_worker(device_together, qapp, monkeypatch):
+    controller, media, host = device_together
+    system = media._system
+
+    def discover_on_worker():
+        system.manager = object()
+        system.sessions["choice"] = object()
+        return ({"id": "choice", "label": "Synthetic player"},)
+
+    async def discover():
+        return await system._submit(discover_on_worker)
+
+    async def wait_for_discovery():
+        while not media._poll_task.done():
+            qapp.processEvents()
+            await asyncio.sleep(0.005)
+
+    monkeypatch.setattr(system, "discover", discover)
+    controller.prefs.set("tray_hint_shown", True)
+    controller.tray = SimpleNamespace(icon=SimpleNamespace(isVisible=lambda: True))
+    controller.panel.show()
+    controller.together.open()
+    media.loop.run_until_complete(asyncio.wait_for(wait_for_discovery(), 2))
+    picker = controller.together.picker
+    worker = system._worker
+    assert picker.isVisible() and picker.sources and worker.is_alive() and system.manager is not None
+
+    controller.panel.close()
+    assert controller.panel.isHidden() and picker.isHidden()
+    assert media._poll_task is None and not host.calls
+    worker.join(timeout=2)
+    assert not worker.is_alive() and system.manager is None and not system.sessions
+    controller.panel.show()
+    assert not picker.isVisible()
+
+
+def test_switch_off_cancels_system_start_before_first_snapshot(device_together, monkeypatch):
+    from test_shared_media import SystemSource, settle
+
+    controller, media, host = device_together
+    system = SystemSource()
+    snapshot_ready = asyncio.Event()
+
+    async def wait_for_snapshot(_token):
+        await snapshot_ready.wait()
+        return system.item
+
+    snapshot = AsyncMock(side_effect=wait_for_snapshot)
+    monkeypatch.setattr(system, "snapshot", snapshot)
+    monkeypatch.setattr(media, "_system", system)
+    controller.open_settings(PAGES.index("一起听看"))
+    toggle = controller.settings.together_toggle
+    media.refresh_sources()
+    media.loop.run_until_complete(settle())
+    media.select_system("choice")
+    assert media.start("system_media", "music")
+    media.loop.run_until_complete(settle())
+    snapshot.assert_awaited_once()
+    poll = media._poll_task
+    assert not poll.done() and media.active and not controller.together.active and not host.calls
+
+    toggle.click()
+    assert not toggle.isChecked() and not media.active and not media._timer.isActive()
+    assert media._poll_task is None
+    snapshot_ready.set()
+    media.loop.run_until_complete(settle())
+    assert poll.cancelled() and not host.calls
+
+    toggle.click()
+    media._system = system
+    media.refresh_sources()
+    media.loop.run_until_complete(settle())
+    media.select_system("choice")
+    media.started.connect(toggle.click)
+    assert not media.start("system_media", "music")
+    assert not toggle.isChecked() and not media.active and not media._timer.isActive()
+    assert media._poll_task is None and not host.calls
 
 
 @pytest.mark.parametrize(("config_enabled", "saved_enabled", "initial_enabled"), [

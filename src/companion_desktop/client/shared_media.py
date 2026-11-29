@@ -196,10 +196,12 @@ class SharedMedia(QObject):
                 self.error.emit("system_media_unavailable")
                 return False
         self.started.emit()
+        if not self._armed:
+            return False
         self._timer.start()
         self._tick()
         self._update_frame_sampling()
-        return True
+        return self._armed
 
     def stop(self):
         """End sharing immediately. The UI decides whether to stop local playback."""

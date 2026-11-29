@@ -222,6 +222,9 @@ class Controller(QObject):
         if self.quitting:
             return True
         if self.prefs.get("close_to_tray") and self.tray is not None and self.tray.icon.isVisible():
+            picker = self.together.picker
+            if not picker.isHidden():
+                picker.close_layer()
             self.panel.hide()
             if not self.prefs.get("tray_hint_shown"):
                 self.prefs.set("tray_hint_shown", True)

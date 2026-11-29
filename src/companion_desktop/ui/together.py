@@ -628,6 +628,7 @@ class Together(QObject):
         self._close_video(from_video)
         if self.media is not None:
             self.media.stop()
+            self.media.release_idle_sources()
         self._sync()
 
     def _close_video(self, from_video=False):
@@ -739,10 +740,7 @@ class Together(QObject):
     def _pref(self, key, value):
         if key == "together_enabled":
             if not value:
-                if self.active:
-                    self.end()
-                elif self.media is not None:
-                    self.media.release_idle_sources()
+                self.end()
             self._reason()
         elif key == "together_source" and not self.picker.isVisible():
             self.picker.set_source(value)
