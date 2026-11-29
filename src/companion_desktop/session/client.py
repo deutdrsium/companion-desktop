@@ -220,6 +220,15 @@ class HttpTransport:
             with opener.open(req, timeout=self.timeout) as response:
                 result = json.load(response)
         except HTTPError as exc:
+            if not self._wrapped:
+                try:
+                    with exc:
+                        result = json.load(exc)
+                except (OSError, ValueError):
+                    result = None
+                error = result.get("error") if isinstance(result, dict) else None
+                if isinstance(error, str) and error:
+                    raise ProtocolError(error) from None
             if exc.code in (401, 403, 404):
                 raise ProtocolError({404: "unsupported_protocol"}.get(exc.code, "unauthorized")) from None
             raise ConnectionError("connection_lost") from None

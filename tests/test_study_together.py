@@ -1,9 +1,11 @@
 """Offline study protocol, presentation, and activity arbitration."""
 
 import asyncio
+from contextlib import closing
 import io
 import json
 from time import monotonic
+from urllib.error import HTTPError
 from uuid import UUID
 
 import pytest
@@ -12,6 +14,8 @@ from companion_desktop.client import shared_media, study_together
 from companion_desktop.client.config import DEFAULTS
 from companion_desktop.client.controller import Controller
 from companion_desktop.client.device_backend import DeviceBackend
+from companion_desktop.client.subtitle_server import SubtitleServer
+from companion_desktop.contracts.wire import ProtocolError
 from companion_desktop.games.stardew.adapter import StardewBridge
 from companion_desktop.session import client
 from companion_desktop.ui.paint import Character
@@ -34,9 +38,11 @@ class StudyHost:
         self.speak = True
         self.release_start = asyncio.Event()
         self.release_start.set()
+        self.release_end = asyncio.Event()
+        self.release_end.set()
         self.cancelled_start = False
-        self.hold_end = False
         self.cancelled_end = False
+        self.active_binding = None
 
     async def __call__(self, operation, payload, *, before_send=None):
         if before_send is not None and not before_send(True):
@@ -44,19 +50,26 @@ class StudyHost:
         self.calls.append((operation, payload))
         response = {"ok": True, "study_session_id": payload["study_session_id"]}
         if operation == "end":
-            if self.hold_end:
-                try:
-                    await asyncio.Event().wait()
-                except asyncio.CancelledError:
-                    self.cancelled_end = True
-                    raise
+            try:
+                await self.release_end.wait()
+            except asyncio.CancelledError:
+                self.cancelled_end = True
+                raise
+            if {key: value for key, value in payload.items() if key != "reason"} != self.active_binding:
+                raise ProtocolError("stale_session")
+            self.active_binding = None
             return {**response, "status": "ended"}
         if operation == "start":
+            if self.active_binding is not None:
+                raise ProtocolError("study_active")
+            self.active_binding = {key: value for key, value in payload.items() if key != "goal"}
             try:
                 await self.release_start.wait()
             except asyncio.CancelledError:
                 self.cancelled_start = True
                 await self.release_start.wait()
+        elif self.status != "active":
+            self.active_binding = None
         return {**response, "revision": payload["revision"], "status": self.status,
                 "companion_state": {"mode": self.mode, "label": self.label},
                 "greeting": {"text": GREETING, "speak": self.speak}}
@@ -103,8 +116,8 @@ def rig(qapp, prefs, tmp_path, monkeypatch):
     monkeypatch.setattr(backend.study_together, "_request", host)
     speech = []
 
-    def enqueue(segments):
-        speech.append((backend.generation, segments))
+    def enqueue(segments, start=0):
+        speech.append((backend.generation, segments[start:]))
         return backend.generation
 
     monkeypatch.setattr(backend, "enqueue_speech", enqueue)
@@ -122,6 +135,13 @@ def rig(qapp, prefs, tmp_path, monkeypatch):
     controller.panel.close()
     if controller.settings is not None:
         controller.settings.close()
+
+
+@pytest.fixture
+def subtitle_server(rig, tmp_path, monkeypatch):
+    with closing(SubtitleServer(tmp_path / "subtitle-test", port=0)) as server:
+        monkeypatch.setattr(rig.controller, "subtitles", server)
+        yield server
 
 
 def test_feature_defaults_off_and_settings_enable_both_actions(rig, monkeypatch):
@@ -182,10 +202,11 @@ def test_manual_round_trip_and_read_only_status(rig, caplog, monkeypatch):
     assert "伴侣忙碌" in panel.study_status.text()
     assert len(rig.speech) == 1
     panel.study_end.click()
-    assert rig.study.session is None and session.goal == ""
+    assert rig.study.session is None and session.goal is None
     assert panel.study_bar.isHidden()
     rig.settle()
-    assert rig.host.calls[-1] == ("end", {**binding, "revision": session.revision + 1, "reason": "user_end"})
+    assert rig.host.calls[-1] == ("end", {**binding, "reason": "user_end"})
+    assert rig.study.revision > binding["revision"]
     assert GOAL not in caplog.text
     store = rig.controller.prefs.store
     assert all(GOAL not in str(store.value(key)) for key in store.allKeys())
@@ -193,7 +214,29 @@ def test_manual_round_trip_and_read_only_status(rig, caplog, monkeypatch):
     assert not rig.backend.shared_media.active and not rig.backend.shared_media.local_player.frame_sampling
 
 
-@pytest.mark.parametrize("goal", ["长" * 81, "line\nbreak", "null\x00", "\ttrim", "extra\x85", "\ud800"])
+def test_same_lease_reopens_after_end_with_original_revision(rig):
+    rig.enable()
+    assert rig.study.start()
+    rig.settle()
+    original = rig.host.active_binding.copy()
+    rig.host.release_end.clear()
+    rig.study.end()
+    assert rig.study.start()
+    rig.settle()
+    assert rig.host.calls[-1] == ("end", {**original, "reason": "user_end"})
+    assert rig.study.state == "starting"
+    rig.host.release_end.set()
+    rig.settle()
+    assert rig.study.state == "active"
+    current = rig.host.active_binding
+    assert current["session_id"] == original["session_id"]
+    assert current["generation"] == original["generation"]
+    assert current["study_session_id"] != original["study_session_id"]
+    assert current["revision"] > original["revision"]
+
+
+@pytest.mark.parametrize("goal", ["\U0001f7e2" * 81, "line\nbreak", "null\x00", "\ttrim", "end\r",
+                                  "extra\x85", "\u200b", "format\u202e", "\ud800"])
 def test_rejects_invalid_goal_without_recording_it(rig, caplog, goal):
     rig.enable()
     notices = []
@@ -202,8 +245,15 @@ def test_rejects_invalid_goal_without_recording_it(rig, caplog, goal):
     rig.settle()
     assert rig.host.calls == [] and notices
     assert goal not in notices[0] and goal not in caplog.text
-    assert rig.study.start(" " + "长" * 80 + " ")
-    assert len(rig.study.session.goal) == 80
+
+
+@pytest.mark.parametrize(("goal", "expected"), [(None, None), ("", None), (" \u3000 ", None),
+                                                (" \u3000" + "\U0001f7e2" * 80 + " ", "\U0001f7e2" * 80)])
+def test_normalizes_optional_goal_by_unicode_code_point(rig, goal, expected):
+    rig.enable()
+    assert rig.study.start(goal)
+    rig.settle()
+    assert rig.host.calls[0][1]["goal"] == expected
 
 
 @pytest.mark.parametrize("retire", ["manual", "generation", "offline", "revoke", "reconnect"])
@@ -335,9 +385,56 @@ def test_revocation_after_a_grant_ends_an_initially_silent_study(rig):
     assert rig.host.calls[-1][-1]["reason"] == "disconnect"
 
 
+@pytest.mark.parametrize("reason", ["manual", "media", "offline", "generation", "revoke"])
+def test_finished_study_greeting_subtitle_clears_without_waiting(rig, subtitle_server, reason):
+    rig.enable()
+    assert rig.study.start()
+    rig.settle()
+    generation, _ = rig.speech[0]
+    player = rig.controller.player
+    rig.backend.audio.emit(generation, "first", 0, GREETING, b"", False)
+    player.play_next()
+    player.finish()
+    held = subtitle_server.snapshot()
+    assert (held["state"], held["text"], held["hold_ms"]) == ("idle", GREETING, 1800)
+    if reason == "manual":
+        rig.controller.panel.study_end.click()
+    elif reason == "media":
+        assert rig.backend.shared_media.start("local_player", "music")
+    elif reason == "offline":
+        rig.disconnect()
+    elif reason == "generation":
+        rig.connect(2)
+    else:
+        rig.withdraw()
+    cleared = subtitle_server.snapshot()
+    assert (cleared["state"], cleared["text"], cleared["progress"]) == ("interrupted", "", 0.0)
+
+
+def test_ending_study_preserves_held_chat_subtitle(rig, subtitle_server):
+    rig.enable()
+    assert rig.study.start()
+    rig.settle()
+    generation, _ = rig.speech[0]
+    player = rig.controller.player
+    rig.backend.audio.emit(generation, "first", 0, GREETING, b"", False)
+    player.play_next()
+    player.finish()
+    reply = "这是一条聊天回复。"
+    rig.controller.send("测试消息")
+    rig.backend.chat_done.emit(rig.controller.active_turn, reply)
+    rig.backend.audio.emit(rig.backend.generation, "reply", 0, reply, b"", False)
+    player.play_next()
+    player.finish()
+    held = subtitle_server.snapshot()
+    assert (held["state"], held["text"]) == ("idle", reply)
+    rig.study.end()
+    assert subtitle_server.snapshot() == held
+
+
 def test_shutdown_bounds_cleanup_with_unresponsive_endpoint(rig):
     rig.enable()
-    rig.host.hold_end = True
+    rig.host.release_end.clear()
     assert rig.study.start(GOAL)
     rig.settle()
     started = monotonic()
@@ -367,3 +464,33 @@ def test_study_transport_uses_bearer_and_direct_json(rig, monkeypatch):
     assert request.get_header("Authorization") == "Bearer synthetic"
     assert request.get_header("Content-type") == "application/json"
     assert json.loads(request.data) == payload and timeout == study_together.END_TIMEOUT
+
+
+@pytest.mark.parametrize(("status", "error", "notice"), [
+    (403, "study_disabled", "服务端暂未启用一起学习。"),
+    (409, "busy_other_activity", "伴侣正在参与其他活动，结束后可以再开始一起学习。"),
+    (409, "stale_session", "本次学习会话已失效，请重新开始一起学习。"),
+])
+def test_structured_study_rejection_keeps_device_connected(rig, monkeypatch, status, error, notice):
+    requests, notices, connections = [], [], []
+
+    class Opener:
+        def open(self, request, *, timeout):
+            requests.append(request.full_url)
+            body = io.BytesIO(json.dumps({"ok": False, "error": error}).encode())
+            raise HTTPError(request.full_url, status, "Rejected", None, body)
+
+    monkeypatch.setattr(client, "build_opener", lambda *args: Opener())
+    monkeypatch.setattr(rig.study, "_request", rig.backend._study_request)
+    rig.study.notice.connect(notices.append)
+    rig.backend.connection.connect(connections.append)
+    rig.enable()
+    binding = rig.backend.session.bound_session()
+    assert rig.study.start()
+    rig.settle(0.05)
+    assert requests == ["http://127.0.0.1/desktop/study/start"]
+    assert notices == [notice]
+    assert rig.study.state == "idle" and rig.study.session is None
+    assert rig.backend.session.bound_session() == binding
+    assert rig.backend.session.granted_session("speak") == binding
+    assert connections == []

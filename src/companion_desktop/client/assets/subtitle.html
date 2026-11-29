@@ -64,6 +64,7 @@ function apply(s){
     box.classList.remove('cut'); box.classList.add('on');
   }else if(s.state==='interrupted'){
     clearTimeout(hold); hold=null;
+    if(s.text==='') text.textContent='';
     box.classList.add('cut'); box.classList.remove('on');
   }else{ /* idle: keep the last line for hold_ms, then fade */
     box.classList.remove('cut');

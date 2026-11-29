@@ -65,6 +65,7 @@ class Controller(QObject):
         self._media_reaction_id = self._media_segments = None
         self.study_together = getattr(backend, "study_together", None) if device else None
         self._study_greeting = None
+        self._study_subtitle = False
         self.utterance_id = None
         self.cue_track = None
         self.model_generation = None
@@ -594,6 +595,9 @@ class Controller(QObject):
         if self._study_greeting is not None:
             self.stop_speech()
             self.state.speech_finished()
+        elif self._study_subtitle:
+            self._study_subtitle = False
+            self.subtitles.set_state("interrupted")
 
     def _presentation_allowed(self):
         if self._study_greeting is not None:
@@ -663,6 +667,7 @@ class Controller(QObject):
             bubble.set_current(clip.index)
         self.state.segment_started(clip.index, total, clip.text)
         if self.subtitles is not None:
+            self._study_subtitle = self._study_greeting is not None
             self.subtitles.set_state("speaking", clip.text, 0.0)
         if not self.device and clip.mouth:
             self.backend.sync("start", clip.audio_id, self.player.player.position())
@@ -776,6 +781,7 @@ class Controller(QObject):
         if not self.device and clip is not None and clip.mouth:
             self.backend.sync("stop", clip.audio_id)
         if self.subtitles is not None:
+            self._study_subtitle = False
             self.subtitles.set_state("interrupted")
         return clip
 
@@ -855,6 +861,7 @@ class Controller(QObject):
         self.text_start = time.monotonic()
         self.text_duration = max(900, min(6000, 65 * len(self.text_line)))
         if self.subtitles is not None:
+            self._study_subtitle = False
             self.subtitles.set_state("speaking", self.text_line, 0)
         self._advance_cues(self.text_index, self.text_line, None, 0, self.text_duration)
 

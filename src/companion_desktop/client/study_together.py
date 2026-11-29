@@ -16,6 +16,11 @@ REQUEST_TIMEOUT = 5
 END_TIMEOUT = 0.6
 STATUS_INTERVAL = 15
 COMPANION_MODES = {"reading", "available", "busy", "unavailable"}
+STUDY_NOTICES = {
+    "study_disabled": "服务端暂未启用一起学习。",
+    "busy_other_activity": "伴侣正在参与其他活动，结束后可以再开始一起学习。",
+    "stale_session": "本次学习会话已失效，请重新开始一起学习。",
+}
 
 
 @dataclass(repr=False, eq=False)
@@ -23,7 +28,7 @@ class StudySession:
     study_session_id: str
     revision: int
     binding: dict
-    goal: str
+    goal: str | None
     started_at: float
     speak_granted: bool
     cancelled: Event = field(default_factory=Event)
@@ -33,10 +38,10 @@ class StudySession:
     def device_generation(self):
         return self.binding["generation"]
 
-    def payload(self, revision):
+    def payload(self):
         return {"device_id": self.binding["device_id"], "session_id": self.binding["desktop_session_id"],
                 "generation": self.device_generation, "study_session_id": self.study_session_id,
-                "revision": revision}
+                "revision": self.revision}
 
 
 class StudyTogether(QObject):
@@ -84,16 +89,17 @@ class StudyTogether(QObject):
             return True
         return False
 
-    def start(self, goal="", *, quiet=False):
+    def start(self, goal=None, *, quiet=False):
         if not self.can_start():
             return False
-        if not isinstance(goal, str) or any(category(char) in {"Cc", "Cs"} for char in goal):
-            self.notice.emit("学习目标不能包含控制字符。")
-            return False
-        goal = goal.strip()
-        if len(goal) > 80:
-            self.notice.emit("学习目标最多 80 个字符。")
-            return False
+        if goal is not None:
+            if not isinstance(goal, str) or any(category(char) in {"Cc", "Cf", "Cs"} for char in goal):
+                self.notice.emit("学习目标不能包含控制或格式字符。")
+                return False
+            goal = goal.strip() or None
+            if goal is not None and len(goal) > 80:
+                self.notice.emit("学习目标最多 80 个字符。")
+                return False
         self.revision += 1
         speak_granted = self._can_speak()
         session = self.session = StudySession(uuid4().hex, self.revision, dict(self._bound_session()),
@@ -136,15 +142,16 @@ class StudyTogether(QObject):
                 self.state = state
                 self.changed.emit()
             return
+        end_payload = {**session.payload(), "reason": reason} if reason is not None else None
         self.revision += 1
         self.session, self._companion_state, self.state = None, None, state
         session.cancelled.set()
-        session.goal = ""
+        session.goal = None
         task, self._task = self._task, None
         if task is not asyncio.current_task(loop=self.loop):
             task.cancel()
-        if reason is not None:
-            request = self._request("end", {**session.payload(self.revision), "reason": reason})
+        if end_payload is not None:
+            request = self._request("end", end_payload)
             cleanup = self.loop.create_task(self._end_remote(request))
             self._retiring.add(cleanup)
             cleanup.add_done_callback(self._retiring.discard)
@@ -167,8 +174,10 @@ class StudyTogether(QObject):
     async def _run(self, session):
         operation = "start"
         try:
+            if self._retiring:
+                await asyncio.wait(self._retiring, timeout=END_TIMEOUT)
             while self._current(session):
-                payload = session.payload(session.revision)
+                payload = session.payload()
                 if operation == "start":
                     payload["goal"] = session.goal
                 response = await asyncio.wait_for(
@@ -192,10 +201,15 @@ class StudyTogether(QObject):
                     operation = "status"
                 await asyncio.sleep(STATUS_INTERVAL)
             self.session_changed()
-        except (ProtocolError, ConnectionError, TimeoutError, asyncio.TimeoutError):
+        except (ProtocolError, ConnectionError, TimeoutError, asyncio.TimeoutError) as exc:
             if self.session is session:
-                self.end("disconnect")
-                self.notice.emit("一起学习连接已结束，可以手动重新开始。")
+                message = STUDY_NOTICES.get(str(exc)) if isinstance(exc, ProtocolError) else None
+                if message is not None:
+                    self._retire("idle")
+                else:
+                    self.end("disconnect")
+                    message = "一起学习连接已结束，可以手动重新开始。"
+                self.notice.emit(message)
 
     @staticmethod
     def _parse_state(response, session, operation):
