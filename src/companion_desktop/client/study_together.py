@@ -123,9 +123,11 @@ class StudyTogether(QObject):
                 and self._bound_session() == session.binding
                 and (not session.speak_granted or self._can_speak()) and self._occupied() is None)
 
+    def is_active(self, session):
+        return self.state == "active" and self._current(session)
+
     def allow_greeting(self, session):
-        return (self.state == "active" and self._current(session) and session.greeting_allowed
-                and session.speak_granted and self._can_speak())
+        return (self.is_active(session) and session.greeting_allowed and session.speak_granted and self._can_speak())
 
     def suppress_greeting(self):
         if self.session is not None and self.session.greeting_allowed:

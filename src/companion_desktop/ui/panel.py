@@ -118,6 +118,13 @@ class Panel(QWidget):
         study_row.addWidget(self.study_end)
         self.study_bar.hide()
         v.addWidget(self.study_bar)
+        self.study_nudge = label("", "body", "ink2", wrap=True)
+        self.study_nudge.setTextFormat(Qt.PlainText)
+        self.study_nudge.setContentsMargins(14, 4, 14, 0)
+        self.study_nudge.hide()
+        v.addWidget(self.study_nudge)
+        self.study_nudge_timer = QTimer(self, interval=6000, singleShot=True)
+        self.study_nudge_timer.timeout.connect(self.clear_study_nudge)
         self.chat = ChatView()
         v.addWidget(self.chat, 1)
         self.composer = Composer(character.name)
@@ -228,6 +235,16 @@ class Panel(QWidget):
 
     def flash(self, state, text):
         self.toast.flash(state, text, y=self.header.height() + 10)
+
+    def show_study_nudge(self, text):
+        self.study_nudge.setText(f"学习提醒 · {text}")
+        self.study_nudge.show()
+        self.study_nudge_timer.start()
+
+    def clear_study_nudge(self):
+        self.study_nudge_timer.stop()
+        self.study_nudge.hide()
+        self.study_nudge.clear()
 
     def resizeEvent(self, e):
         super().resizeEvent(e)

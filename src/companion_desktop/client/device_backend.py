@@ -7,7 +7,8 @@ import sys
 from threading import Thread
 from time import monotonic
 
-from PyQt5.QtCore import QTimer, pyqtSignal
+from PyQt5.QtCore import QTimer, QUrl, pyqtSignal
+from PyQt5.QtNetwork import QNetworkAccessManager, QNetworkProxy, QNetworkReply, QNetworkRequest
 
 from ..avatar.local_vts import LocalVTS
 from ..avatar.model_catalog import load_mapping
@@ -19,10 +20,12 @@ from ..session.client import DesktopSession, HttpTransport
 from .connection import frame_glance_allowed
 from .legacy_backend import LegacyBackend
 from .shared_media import SharedMedia
+from .study_observation import StudyObservation
 from .study_together import END_TIMEOUT, REQUEST_TIMEOUT, StudyTogether
 
 log = logging.getLogger(__name__)
 SCREEN_END_GRACE_SECONDS = 1.25
+STUDY_OBSERVE_RESPONSE_LIMIT = 32 * 1024
 
 
 def _vts_cursor(model_position):
@@ -110,6 +113,10 @@ class DeviceBackend(LegacyBackend):
             self.loop, self._study_request, self.session.bound_session,
             lambda: self.session.granted_session("speak") is not None, self._study_occupied,
             cfg.get("study_together_enabled") is True, self)
+        self.study_observation = StudyObservation(
+            self.study_together, lambda: (self.session.granted_session("speak") is not None
+                                         and frame_glance_allowed(self.base + self.api)), self)
+        self._study_network = None
         self.shared_media.started.connect(self.study_together.session_changed)
         self.session.subscribe(self._event)
 
@@ -124,12 +131,70 @@ class DeviceBackend(LegacyBackend):
         prefix, key = self.base + self.api + "/study/", self.key
 
         def request(operation, payload, *, before_send=None):
-            timeout = END_TIMEOUT if operation == "end" else REQUEST_TIMEOUT
             data = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            if operation == "observe":
+                return self._observe_request(prefix + operation, key, data, before_send)
+            timeout = END_TIMEOUT if operation == "end" else REQUEST_TIMEOUT
             return HttpTransport(prefix + operation, key, timeout=timeout, wrapped=False).request(
                 data, before_send=before_send)
 
         return request
+
+    async def _observe_request(self, endpoint, key, data, before_send):
+        if (endpoint != self.base + self.api + "/study/observe" or not frame_glance_allowed(endpoint)
+                or before_send is None or not before_send(True)):
+            raise ProtocolError("stale_session")
+        if self._study_network is None:
+            self._study_network = QNetworkAccessManager(self)
+            self._study_network.setProxy(QNetworkProxy(QNetworkProxy.NoProxy))
+        request = QNetworkRequest(QUrl(endpoint))
+        request.setRawHeader(b"Authorization", f"Bearer {key}".encode("utf-8"))
+        request.setHeader(QNetworkRequest.ContentTypeHeader, "application/json")
+        request.setAttribute(QNetworkRequest.RedirectPolicyAttribute, QNetworkRequest.ManualRedirectPolicy)
+        reply = self._study_network.post(request, data)
+        reply.setReadBufferSize(STUDY_OBSERVE_RESPONSE_LIMIT + 1)
+        finished = self.loop.create_future()
+        oversized = False
+
+        def complete():
+            if not finished.done():
+                finished.set_result(None)
+
+        def check_size():
+            nonlocal oversized
+            size = reply.header(QNetworkRequest.ContentLengthHeader)
+            if (reply.bytesAvailable() > STUDY_OBSERVE_RESPONSE_LIMIT
+                    or (isinstance(size, int) and size > STUDY_OBSERVE_RESPONSE_LIMIT)):
+                oversized = True
+                if not reply.isFinished():
+                    reply.abort()
+
+        reply.metaDataChanged.connect(check_size)
+        reply.readyRead.connect(check_size)
+        reply.finished.connect(complete)
+        try:
+            if not reply.isFinished():
+                await finished
+            check_size()
+            if oversized:
+                raise ProtocolError("response_too_large")
+            status = reply.attribute(QNetworkRequest.HttpStatusCodeAttribute)
+            if status in (401, 403, 404):
+                raise ProtocolError("unsupported_protocol" if status == 404 else "unauthorized")
+            if status != 409 and (status != 200 or reply.error() != QNetworkReply.NoError):
+                raise ConnectionError("connection_lost")
+            try:
+                response = json.loads(reply.read(STUDY_OBSERVE_RESPONSE_LIMIT))
+            except (ValueError, RecursionError):
+                raise ProtocolError("invalid_response") from None
+            if status == 409:
+                error = response.get("error") if isinstance(response, dict) else None
+                raise ProtocolError(error if isinstance(error, str) and error else "invalid_response")
+            return response
+        finally:
+            if not reply.isFinished():
+                reply.abort()
+            reply.deleteLater()
 
     def set_base(self, base):
         if base.rstrip("/") != self.base:
@@ -240,6 +305,7 @@ class DeviceBackend(LegacyBackend):
     def start_stardew(self):
         if self.closed or self.stardew is None or self.session.game_state_session() is None:
             return False
+        self.study_observation.interrupt()
         self.loop.call_soon(self._open_stardew)
         return True
 
@@ -279,6 +345,7 @@ class DeviceBackend(LegacyBackend):
         if kind in {"connection", "capabilities"}:
             self.shared_media.session_changed()
             self.study_together.session_changed()
+            self.study_observation.session_changed()
         if kind == "connection":
             if self.avatar is not None:
                 self._update_avatar_output()

@@ -16,7 +16,7 @@ from ..contracts.lines import parse_reply, sentence_spans
 from ..ui.observe import ConsentDialog
 from ..ui.panel import Panel
 from ..ui.session_state import SessionState
-from ..ui.settings import SettingsWindow
+from ..ui.settings import STUDY_OBSERVATION_UNAVAILABLE, SettingsWindow
 from ..ui.together import Together
 from .audio import PcmClip
 from .connection import frame_glance_allowed
@@ -64,8 +64,10 @@ class Controller(QObject):
         self.shared_media = getattr(backend, "shared_media", None) if device else None
         self._media_reaction_id = self._media_segments = None
         self.study_together = getattr(backend, "study_together", None) if device else None
+        self.study_observation = getattr(backend, "study_observation", None) if device else None
         self._study_greeting = None
-        self._study_subtitle = False
+        self._study_nudge = None
+        self._study_subtitle = None
         self.utterance_id = None
         self.cue_track = None
         self.model_generation = None
@@ -101,6 +103,12 @@ class Controller(QObject):
             self.panel.study_end.clicked.connect(lambda: self.study_together.end())
             self.study_together.set_enabled(prefs.get("study_together_enabled", self.study_together.enabled))
             self._update_study()
+        if self.study_observation is not None:
+            self.study_observation.ready = self._study_ready
+            self.study_observation.presenting = self._study_presenting
+            self.study_observation.notice.connect(lambda text: self.panel.flash("idle", text))
+            self.study_observation.nudge.connect(self._play_study_nudge)
+            self.study_observation.cancelled.connect(self._cancel_study_nudge)
         if self.shared_media is not None:
             self.shared_media.set_frame_glance(prefs.get("together_frame_glance"), store=prefs.store)
             self.shared_media.can_present = self._media_ready
@@ -269,6 +277,7 @@ class Controller(QObject):
             self.settings = s
         self.settings.set_observe_switches(self.periodic, False)
         self.settings.set_together_note(self.together.reason(ignore_pref=True))
+        self.settings.set_study_observation_available(self.study_observation is not None and self.study_together.enabled)
         self._update_glance_settings()
         self.settings.show_page(page)
         self.settings.show()
@@ -341,15 +350,33 @@ class Controller(QObject):
             self.player.set_volume(value)
             if not value and self.study_together is not None:
                 self.study_together.suppress_greeting()
+                if self._study_nudge is not None:
+                    self.study_observation.interrupt()
         elif key.startswith("subtitle_"):
             self._subtitle_style()
         elif key == "together_frame_glance" and self.shared_media is not None:
             self.shared_media.set_frame_glance(value)
         elif key == "study_together_enabled" and self.study_together is not None:
             self.study_together.set_enabled(value)
+            if not value and self.prefs.get("study_observation_enabled"):
+                self.prefs.set("study_observation_enabled", False)
+            if self.settings is not None:
+                self.settings.set_study_observation_available(self.study_observation is not None and bool(value))
+        elif key == "study_observation_enabled" and self.study_observation is not None:
+            if value and not self.study_together.enabled:
+                self.prefs.set("study_observation_enabled", False)
+                self.panel.flash("idle", STUDY_OBSERVATION_UNAVAILABLE)
+                return
+            enabled = self.prefs.get(key)
+            self.study_observation.set_enabled(enabled)
+            if self.settings is not None:
+                self.settings.set_study_observation_available(self.study_together.enabled)
+            self.panel.flash("idle", "已开启学习观察（每 15 分钟至多提醒一次）" if enabled else "已关闭学习观察")
         elif key == "voice_enabled" and not value:
             if self.study_together is not None:
                 self.study_together.suppress_greeting()
+            if self._study_nudge is not None:
+                self.study_observation.interrupt()
             if self.device and (self.reading is not None or self._media_reaction_id is not None):
                 self.stop()
             elif not self.device:
@@ -364,6 +391,8 @@ class Controller(QObject):
     def _state_changed(self, state):
         if self.settings is not None:
             self.settings.set_together_note(self.together.reason(ignore_pref=True))
+        if self.study_observation is not None and not self._study_ready():
+            self.study_observation.interrupt()
         if state.presence == "idle" and self.reading is not None and self.reading.mode == "interrupted":
             self.reading.set_mode("stopped")
             self.reading = None
@@ -373,6 +402,8 @@ class Controller(QObject):
     def _typing(self, active):
         if active and self.study_together is not None:
             self.study_together.suppress_greeting()
+        if active and self.study_observation is not None:
+            self.study_observation.interrupt()
         if active and self.shared_media is not None:
             self.shared_media.interrupt_reaction()
         self.state.set_typing(active)
@@ -411,6 +442,8 @@ class Controller(QObject):
     def _dispatch(self, bubble, resent=False):
         if self.study_together is not None:
             self.study_together.suppress_greeting()
+        if self.study_observation is not None:
+            self.study_observation.interrupt()
         if self.shared_media is not None:
             self.shared_media.interrupt_reaction()
         if self.device and resent:
@@ -591,6 +624,17 @@ class Controller(QObject):
         return (self.player is not None and self.prefs.get("voice_enabled") and self.prefs.get("volume") > 0
                 and self.backend.can_speak)
 
+    def _study_ready(self):
+        if not self.state.can_send or self.resend or self.panel.composer.entry.composing:
+            return False
+        if self._study_nudge is None:
+            return self._media_ready()
+        return (not self.quitting and not self.state.typing and self.active_turn is None and not self.outbox
+                and self.state.presence in ("idle", "speaking") and self.reading is None)
+
+    def _study_presenting(self):
+        return self._study_nudge is not None or self.panel.study_nudge_timer.isActive()
+
     def _play_study_greeting(self, session, text):
         if self._media_ready() and self._study_voice_enabled() and self.study_together.allow_greeting(session):
             self._study_greeting = session
@@ -601,11 +645,35 @@ class Controller(QObject):
         if self._study_greeting is not None:
             self.stop_speech()
             self.state.speech_finished()
-        elif self._study_subtitle:
-            self._study_subtitle = False
+        elif self._study_subtitle == "greeting":
+            self._study_subtitle = None
+            self.subtitles.set_state("interrupted")
+
+    def _play_study_nudge(self, session, text):
+        if not self.study_observation.allows(session):
+            self.study_observation.interrupt()
+            return
+        self.panel.show_study_nudge(text)
+        if self._study_voice_enabled():
+            self._study_nudge = session
+            self.utterance_id = session.study_session_id
+            self.reading_gen = self.backend.enqueue_speech([text])
+
+    def _cancel_study_nudge(self):
+        self.panel.clear_study_nudge()
+        if self._study_nudge is not None:
+            self.stop_speech()
+            self.state.speech_finished()
+        elif self._study_subtitle == "nudge":
+            self._study_subtitle = None
             self.subtitles.set_state("interrupted")
 
     def _presentation_allowed(self):
+        if self._study_nudge is not None:
+            if self._study_voice_enabled() and self.study_observation.allows(self._study_nudge):
+                return True
+            self.study_observation.interrupt()
+            return False
         if self._study_greeting is not None:
             if (not self.quitting and not self.state.typing and self.active_turn is None and not self.outbox
                     and self._study_voice_enabled() and self.study_together.allow_greeting(self._study_greeting)):
@@ -637,6 +705,8 @@ class Controller(QObject):
         if self.device:
             if not self.prefs.get("voice_enabled") or not self.backend.can_speak:
                 return
+            if self.study_observation is not None:
+                self.study_observation.interrupt()
             self.stop_speech()
         self._read(bubble, start)
         bubble.set_mode("plain")
@@ -657,7 +727,8 @@ class Controller(QObject):
             self.player.discard_pcm(clip)
 
     def _clip_started(self, clip):
-        if self._study_greeting is not None and not self._presentation_allowed():
+        if ((self._study_greeting is not None or self._study_nudge is not None)
+                and not self._presentation_allowed()):
             return
         if self.avatar is not None:
             self.avatar.end_conversation()
@@ -673,7 +744,8 @@ class Controller(QObject):
             bubble.set_current(clip.index)
         self.state.segment_started(clip.index, total, clip.text)
         if self.subtitles is not None:
-            self._study_subtitle = self._study_greeting is not None
+            self._study_subtitle = ("nudge" if self._study_nudge is not None
+                                    else "greeting" if self._study_greeting is not None else None)
             self.subtitles.set_state("speaking", clip.text, 0.0)
         if not self.device and clip.mouth:
             self.backend.sync("start", clip.audio_id, self.player.player.position())
@@ -713,7 +785,7 @@ class Controller(QObject):
                 self.reading = None
                 self.reading_gen = None
                 self._speech_done()
-        elif (self._study_greeting is not None
+        elif (self._study_greeting is not None or self._study_nudge is not None
               or (self._media_segments is not None and clip.index >= len(self._media_segments) - 1)):
             self.reading_gen = None
             self._speech_done()
@@ -741,9 +813,13 @@ class Controller(QObject):
         self._speech_failed(clip.index)
 
     def _speech_error(self, generation, index):
-        if self._study_greeting is not None and self.reading_gen is not None and generation == self.reading_gen + 1:
-            self._cancel_study_greeting()
-            return
+        if self.reading_gen is not None and generation == self.reading_gen + 1:
+            if self._study_greeting is not None:
+                self._cancel_study_greeting()
+                return
+            if self._study_nudge is not None:
+                self.study_observation.interrupt()
+                return
         if generation != self.reading_gen:
             return
         if self.device:
@@ -787,12 +863,14 @@ class Controller(QObject):
         if not self.device and clip is not None and clip.mouth:
             self.backend.sync("stop", clip.audio_id)
         if self.subtitles is not None:
-            self._study_subtitle = False
+            self._study_subtitle = None
             self.subtitles.set_state("interrupted")
         return clip
 
     def stop(self):
         """Esc / stop key / tray: cancel thinking or stop speaking."""
+        if self.study_observation is not None:
+            self.study_observation.interrupt()
         if self.shared_media is not None:
             self.shared_media.interrupt_reaction()
         if (self.state.presence == "thinking" or self.device) and self.active_turn is not None:
@@ -842,7 +920,7 @@ class Controller(QObject):
 
     def _finish_presentation(self):
         self.cue_track = None
-        self._study_greeting = None
+        self._study_greeting = self._study_nudge = None
         if not self.gestures:
             self.utterance_id = None
             self._finish_media_reaction()
@@ -867,7 +945,7 @@ class Controller(QObject):
         self.text_start = time.monotonic()
         self.text_duration = max(900, min(6000, 65 * len(self.text_line)))
         if self.subtitles is not None:
-            self._study_subtitle = False
+            self._study_subtitle = None
             self.subtitles.set_state("speaking", self.text_line, 0)
         self._advance_cues(self.text_index, self.text_line, None, 0, self.text_duration)
 
@@ -886,7 +964,7 @@ class Controller(QObject):
         if self.text_lines is not None and self.subtitles is not None:
             self.subtitles.set_state("interrupted")
         self.text_lines = self.cue_track = self.utterance_id = None
-        self._study_greeting = None
+        self._study_greeting = self._study_nudge = None
         self._finish_media_reaction()
         if self.avatar is not None:
             self.avatar.end_conversation()

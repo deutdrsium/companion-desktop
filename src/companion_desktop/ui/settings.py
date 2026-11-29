@@ -18,6 +18,9 @@ TOGETHER_PRIVACY = ("仅发送标题、媒体类型、播放来源、播放状�
                     "系统播放器会附加歌手信息。音频与视频文件本身均保留在本地。")
 GLANCE_LABEL = "允许参考画面"
 GLANCE_PRIVACY = "开启后，在画面明显切换时发送一张低分辨率截帧以理解内容，约每 10 分钟一次，不作留存。"
+STUDY_OBSERVATION_LABEL = "学习观察与轻提醒"
+STUDY_OBSERVATION_PRIVACY = "开启后仅读取当前活动窗口标题摘要，间隔不少于 15 分钟提供一次轻声提醒；不截屏、不留存记录，锁屏或结束学习后立即停止。"
+STUDY_OBSERVATION_UNAVAILABLE = "请先开启一起学习后再启用此项。"
 
 
 def together_privacy(glance_enabled):
@@ -39,20 +42,26 @@ class Prefs(QObject):
                 "subtitle_style": "plate", "subtitle_size": 100, "subtitle_hold_ms": 1800,
                 "subtitle_nameplate": True, "consent_periodic": False, "consent_autonomous": False,
                 "tray_hint_shown": False, "together_enabled": True, "together_source": "local_player",
-                "together_frame_glance": False, "study_together_enabled": False}
+                "together_frame_glance": False, "study_together_enabled": False, "study_observation_enabled": False}
 
     def __init__(self, org="CompanionDesktop", app="Panel", *, together_enabled=True):
         super().__init__()
         self.store = QSettings(org, app)
         self.defaults = {**self.DEFAULTS, "together_enabled": together_enabled}
+        self._study_observation_enabled = self.defaults["study_observation_enabled"]
 
     def get(self, key, default=None):
+        if key == "study_observation_enabled":
+            return self._study_observation_enabled
         if default is None:
             default = self.defaults[key]
         return self.store.value(key, default, type=type(default))
 
     def set(self, key, value):
-        self.store.setValue(key, value)
+        if key == "study_observation_enabled":
+            self._study_observation_enabled = value is True
+        else:
+            self.store.setValue(key, value)
         self.changed.emit(key, value)
 
 
@@ -595,7 +604,8 @@ class SettingsWindow(QWidget):
                      "系统播放器：读取系统当前播放状态，不接管播放控制。"),
                 _row(GLANCE_LABEL, self.glance_toggle, GLANCE_PRIVACY),
                 self.glance_note, self.together_note, hline(),
-                label("数据与隐私说明", "body", bold=True), self.glance_privacy, hline(), self._study()]
+                label("数据与隐私说明", "body", bold=True), self.glance_privacy, hline(),
+                self._study(), *self._study_observation()]
 
     def _study(self):
         name = "一起学习（安静陪伴）"
@@ -604,6 +614,21 @@ class SettingsWindow(QWidget):
         detail = ("每次需手动发起。可选学习目标仅用于本次会话；关闭语音时仅展示陪伴状态。"
                   if self.study_enabled is not None else "需启用新版桌面会话后方可使用。")
         return _row(name, self.study_toggle, detail)
+
+    def _study_observation(self):
+        self.study_observation_toggle = self._toggle("study_observation_enabled", STUDY_OBSERVATION_LABEL)
+        self.study_observation_note = label(STUDY_OBSERVATION_UNAVAILABLE, "caption", theme.ERROR_FG, wrap=True)
+        self.set_study_observation_available(bool(self.study_enabled))
+        return [_row(STUDY_OBSERVATION_LABEL, self.study_observation_toggle, STUDY_OBSERVATION_PRIVACY),
+                self.study_observation_note]
+
+    def set_study_observation_available(self, available):
+        toggle = self.study_observation_toggle
+        toggle.setEnabled(available)
+        toggle.blockSignals(True)
+        toggle.setChecked(available and self.prefs.get("study_observation_enabled"))
+        toggle.blockSignals(False)
+        self.study_observation_note.setVisible(not available)
 
     def _update_glance_privacy(self):
         self.glance_privacy.setText(together_privacy(self.glance_toggle.isEnabled() and self.glance_toggle.isChecked()))
