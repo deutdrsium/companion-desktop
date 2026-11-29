@@ -18,9 +18,9 @@ END_TIMEOUT = 0.6
 STATUS_INTERVAL = 15
 COMPANION_MODES = {"reading", "available", "busy", "unavailable"}
 STUDY_NOTICES = {
-    "study_disabled": "服务端暂未启用一起学习。",
-    "busy_other_activity": "伴侣正在参与其他活动，结束后可以再开始一起学习。",
-    "stale_session": "本次学习会话已失效，请重新开始一起学习。",
+    "study_disabled": "服务端暂未启用一起学习功能。",
+    "busy_other_activity": "当前正在进行其他活动，结束后即可开启一起学习。",
+    "stale_session": "本次学习会话已失效，请重新开启。",
 }
 
 
@@ -88,11 +88,11 @@ class StudyTogether(QObject):
             return False
         reason = self._occupied()
         if reason == "yield_media":
-            self.notice.emit("请先结束一起听或一起看，再开始一起学习。")
+            self.notice.emit("请先结束当前的一起听/看会话，再开启一起学习。")
         elif reason == "yield_game":
-            self.notice.emit("请先结束游戏桥接，再开始一起学习。")
+            self.notice.emit("请先停止星露谷联机桥接，再开启一起学习。")
         elif self._bound_session() is None:
-            self.notice.emit("桌面连接恢复后，就可以开始一起学习。")
+            self.notice.emit("请等待服务器连接恢复后再开启一起学习。")
         else:
             return True
         return False
@@ -102,11 +102,11 @@ class StudyTogether(QObject):
             return False
         if goal is not None:
             if not isinstance(goal, str) or any(category(char) in {"Cc", "Cf", "Cs"} for char in goal):
-                self.notice.emit("学习目标不能包含控制或格式字符。")
+                self.notice.emit("学习目标不可包含控制字符或特殊格式字符。")
                 return False
             goal = goal.strip() or None
             if goal is not None and len(goal) > 80:
-                self.notice.emit("学习目标最多 80 个字符。")
+                self.notice.emit("学习目标长度不可超过 80 个字符。")
                 return False
         self.revision += 1
         speak_granted = self._can_speak()
@@ -229,7 +229,7 @@ class StudyTogether(QObject):
                     self._retire("idle")
                 else:
                     self.end("disconnect")
-                    message = "一起学习连接已结束，可以手动重新开始。"
+                    message = "一起学习会话已结束，如需继续请手动重新开启。"
                 self.notice.emit(message)
 
     @staticmethod

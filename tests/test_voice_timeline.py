@@ -74,10 +74,15 @@ class Player(FakePlayer):
 
 class Microphone(QObject):
     speech_started = pyqtSignal()
+    speech_ended = pyqtSignal()
 
     def __init__(self):
         super().__init__()
         self.active = False
+        self.monitoring = False
+
+    def monitor(self, active):
+        self.monitoring = active
 
     def start(self):
         self.active = True
@@ -284,7 +289,7 @@ def test_device_idle_requires_confirmed_grant_and_survives_host_disconnect(devic
         session.start()
         await wait_for(lambda: controller.state.connection == "connected")
         assert not controller.state.can_send
-        assert controller.state.status_text() == "设备未获对话授权"
+        assert controller.state.status_text() == "当前设备未获得对话授权"
         frame_task = asyncio.create_task(backend._frames())
         try:
             await asyncio.sleep(0.05)
@@ -312,7 +317,7 @@ def test_device_idle_requires_confirmed_grant_and_survives_host_disconnect(devic
             newest = len(rig.vts.frames)
             await asyncio.sleep(0.05)
             assert len(rig.vts.frames) == newest
-            assert controller.state.status_text() == "设备绑定或连接凭据未获授权"
+            assert controller.state.status_text() == "当前设备尚未完成授权绑定"
             assert "正在重连" not in controller.panel.banner.detail.text()
         finally:
             frame_task.cancel()

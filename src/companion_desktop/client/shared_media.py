@@ -10,7 +10,6 @@ from PyQt5.QtCore import QObject, Qt, QTimer, pyqtSignal
 
 from ..contracts.lines import parse_reply
 from ..contracts.wire import ProtocolError, utterance
-from .frame_glance import changed_scene
 from .media_sources import LocalPlayer, SystemMedia, TimedText, wire_text
 
 
@@ -42,9 +41,7 @@ class SharedMedia(QObject):
     def __init__(self, loop, request, granted_session, parent=None, *, clock=monotonic):
         super().__init__(parent)
         self.loop, self._request, self._granted_session, self.clock = loop, request, granted_session, clock
-        self.local_player = LocalPlayer(self)
-        self.local_player.changed.connect(self._read_local)
-        self.local_player.frame_sampled.connect(self._sample_glance)
+        self._local_player = None
         self._system = SystemMedia()
         self._system_lock = asyncio.Lock()
         self._system_changed.connect(self._system_event, Qt.QueuedConnection)
@@ -81,6 +78,14 @@ class SharedMedia(QObject):
         self.glance_transport_allowed = lambda: True
         self.can_present = lambda: False
         self._state = {"type": "shared_media.state", "status": "idle", "media_id": None, "seq": -1}
+
+    @property
+    def local_player(self):
+        if self._local_player is None:
+            self._local_player = LocalPlayer(self)
+            self._local_player.changed.connect(self._read_local)
+            self._local_player.frame_sampled.connect(self._sample_glance)
+        return self._local_player
 
     @property
     def state(self):
@@ -137,6 +142,21 @@ class SharedMedia(QObject):
 
     def refresh_sources(self):
         self._poll_system(discover=True)
+
+    def release_idle_sources(self):
+        if self._armed:
+            return
+        if self._local_player is not None:
+            self._local_player.deleteLater()
+            self._local_player = None
+        if self._poll_task is not None:
+            self._poll_task.cancel()
+            self._poll_task = None
+            self._system.close()
+            self._system = SystemMedia()
+            self._system_token = None
+            self._sources = ()
+            self.sources_changed.emit(self.sources)
 
     def select_system(self, source_id):
         if source_id not in {item["id"] for item in self._sources}:
@@ -206,6 +226,7 @@ class SharedMedia(QObject):
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        self.release_idle_sources()
         self._system.close()
 
     def session_changed(self):
@@ -265,7 +286,8 @@ class SharedMedia(QObject):
 
     def _update_frame_sampling(self):
         enabled = self._glance_active()
-        self.local_player.set_frame_sampling(enabled)
+        if self._local_player is not None:
+            self._local_player.set_frame_sampling(enabled)
         if not enabled:
             self._glance_frame = None
             self._cancel_glance()
@@ -308,6 +330,8 @@ class SharedMedia(QObject):
         self._glance_signature_task = self.loop.create_task(self._check_glance_cut(previous, current, reason))
 
     async def _check_glance_cut(self, previous, current, reason):
+        from .frame_glance import changed_scene
+
         try:
             cut = await asyncio.to_thread(changed_scene, previous[0], current[0])
             if cut and self._glance_frame is current:

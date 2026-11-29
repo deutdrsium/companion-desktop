@@ -18,6 +18,7 @@ from ..contracts.wire import ProtocolError
 from ..session.client import DesktopSession, HttpTransport
 from .connection import frame_glance_allowed
 from .legacy_backend import LegacyBackend
+from .shared_media import SharedMedia
 from .study_together import END_TIMEOUT, REQUEST_TIMEOUT, StudyTogether
 
 log = logging.getLogger(__name__)
@@ -99,26 +100,21 @@ class DeviceBackend(LegacyBackend):
                 log.warning("Stardew bridge configuration unavailable")
         self.session = DesktopSession(self._transport, permissions=permissions, avatar=self.avatar, game=self.stardew,
                                       game_state=self.stardew is not None)
-        self.shared_media = None
         self.media_transport = None
-        if cfg.get("shared_media_enabled") is True:
-            from .shared_media import SharedMedia
-
-            self.shared_media = SharedMedia(self.loop, self._shared_media_request,
-                                            lambda: self.session.granted_session("speak"), self)
-            self.shared_media.glance_transport_allowed = lambda: frame_glance_allowed(self.base + self.api)
-            if self.avatar is not None:
-                self.shared_media.tier.connect(self._media_pose)
+        self.shared_media = SharedMedia(self.loop, self._shared_media_request,
+                                        lambda: self.session.granted_session("speak"), self)
+        self.shared_media.glance_transport_allowed = lambda: frame_glance_allowed(self.base + self.api)
+        if self.avatar is not None:
+            self.shared_media.tier.connect(self._media_pose)
         self.study_together = StudyTogether(
             self.loop, self._study_request, self.session.bound_session,
             lambda: self.session.granted_session("speak") is not None, self._study_occupied,
             cfg.get("study_together_enabled") is True, self)
-        if self.shared_media is not None:
-            self.shared_media.started.connect(self.study_together.session_changed)
+        self.shared_media.started.connect(self.study_together.session_changed)
         self.session.subscribe(self._event)
 
     def _study_occupied(self):
-        if self.shared_media is not None and self.shared_media.active:
+        if self.shared_media.active:
             return "yield_media"
         if self.stardew is not None and self.stardew.status["state"] in {"connecting", "active"}:
             return "yield_game"
@@ -280,9 +276,8 @@ class DeviceBackend(LegacyBackend):
 
     def _event(self, event):
         kind = event["type"]
-        if self.shared_media is not None and kind in {"connection", "capabilities"}:
-            self.shared_media.session_changed()
         if kind in {"connection", "capabilities"}:
+            self.shared_media.session_changed()
             self.study_together.session_changed()
         if kind == "connection":
             if self.avatar is not None:
@@ -381,8 +376,7 @@ class DeviceBackend(LegacyBackend):
                 try:
                     if self.stardew is not None:
                         await self.stardew.close()
-                    if self.shared_media is not None:
-                        await self.shared_media.close()
+                    await self.shared_media.close()
                     await self.session.close()
                 finally:
                     await asyncio.gather(*self.tasks, return_exceptions=True)

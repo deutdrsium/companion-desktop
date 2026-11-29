@@ -123,7 +123,7 @@ def rig(qapp, prefs, tmp_path, monkeypatch):
     monkeypatch.setattr(DeviceBackend, "_shared_media_request", MediaHost())
     monkeypatch.setattr(shared_media, "LocalPlayer", LocalSource)
     cfg = {**DEFAULTS, "server": {**DEFAULTS["server"], "api_path": "/desktop"},
-           "shared_media_enabled": True, "stardew": {**DEFAULTS["stardew"], "enabled": True}}
+           "stardew": {**DEFAULTS["stardew"], "enabled": True}}
     backend = DeviceBackend("http://127.0.0.1", "synthetic", cfg, tmp_path)
     monkeypatch.setattr(backend.study_together, "_new_request", lambda: host)
     speech = []
@@ -387,7 +387,8 @@ def test_activity_yields_and_blocks_study(rig, monkeypatch, occupant):
     notices = []
     rig.study.notice.connect(notices.append)
     assert not rig.study.start()
-    assert notices and notices[0].startswith("请先结束")
+    assert notices == [{"media": "请先结束当前的一起听/看会话，再开启一起学习。",
+                        "game": "请先停止星露谷联机桥接，再开启一起学习。"}[occupant]]
     assert [operation for operation, _ in rig.host.calls] == ["start", "end"]
 
 
@@ -528,9 +529,9 @@ def test_study_transport_uses_bearer_and_direct_json(rig, monkeypatch):
 
 
 @pytest.mark.parametrize(("status", "error", "notice"), [
-    (403, "study_disabled", "服务端暂未启用一起学习。"),
-    (409, "busy_other_activity", "伴侣正在参与其他活动，结束后可以再开始一起学习。"),
-    (409, "stale_session", "本次学习会话已失效，请重新开始一起学习。"),
+    (403, "study_disabled", "服务端暂未启用一起学习功能。"),
+    (409, "busy_other_activity", "当前正在进行其他活动，结束后即可开启一起学习。"),
+    (409, "stale_session", "本次学习会话已失效，请重新开启。"),
 ])
 def test_structured_study_rejection_keeps_device_connected(rig, monkeypatch, status, error, notice):
     requests, notices, connections = [], [], []

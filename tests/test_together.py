@@ -1,5 +1,10 @@
 """Listen / watch together UI, driven by a synthetic shared_media (offscreen, no audio, no network)."""
 
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import pytest
 from PyQt5.QtCore import QCoreApplication, QEvent
 from PyQt5.QtWidgets import QWidget
 
@@ -46,13 +51,14 @@ def cleanup(panel):
     QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
 
 
-def test_flag_off_explains_why_in_picker(qapp, prefs):
-    t, panel, _ = make(prefs, None, "一起听/看还没开启：本机设置里的 shared_media_enabled 是关闭的。")
+def test_unavailable_backend_explains_why_in_picker(qapp, prefs):
+    reason = "此功能当前不可用，请检查桌面会话连接状态。"
+    t, panel, _ = make(prefs, None, reason)
     panel.show()
     panel.header.together.click()
     p = t.picker
     assert p.isVisible() and shown(p.blocked, p) and not shown(p.form, p)
-    assert "shared_media_enabled" in p.blocked_text.text()
+    assert p.blocked_text.text() == reason
     assert not p.go.isEnabled()
     assert not t.begin({"kind": "music", "source": "local_player", "path": "a.mp3", "system_id": None})
     cleanup(panel)
@@ -61,11 +67,12 @@ def test_flag_off_explains_why_in_picker(qapp, prefs):
 def test_missing_speak_permission_and_offline_and_pref_off(qapp, prefs):
     media = FakeMedia()
     t, panel, _ = make(prefs, media, permissions={"avatar"})
-    assert "speak" in t.reason() and "授权" in t.reason()
+    assert t.reason() == ("当前设备尚未获得对话授权，暂无法与测试一起听/看。"
+                          "请在管理端授权后，前往“设置 → 连接”点击“重新连接”。")
     t.state.set_permissions({"speak"})
     assert t.reason() is None
     t.state.set_connection("offline", 1, 3000)
-    assert "连上服务器" in t.reason()
+    assert t.reason() == "请等待服务器连接恢复后再开始。"
     t.state.set_connection("connected")
     prefs.set("together_enabled", False)
     assert "设置" in t.picker.blocked_text.text()
@@ -74,11 +81,13 @@ def test_missing_speak_permission_and_offline_and_pref_off(qapp, prefs):
 
 
 def test_controller_without_device_session_says_so(ctl):
+    reason = "当前未启用新版桌面会话，暂不可使用一起听/看。"
     ctl.panel.show()
     ctl.panel.header.together.click()
-    assert "device_session" in ctl.together.picker.blocked_text.text()
+    assert ctl.together.picker.blocked_text.text() == reason
     ctl.open_settings(PAGES.index("一起听看"))
-    assert "device_session" in ctl.settings.together_note.text()
+    assert ctl.settings.together_note.text() == reason
+    assert not ctl.settings.together_toggle.isEnabled()
     ctl.settings.close()
 
 
@@ -125,7 +134,8 @@ def test_bad_file_shows_inline_error(qapp, prefs):
     picks.append("C:/x.bad")
     t.picker.choose.click()
     t.picker.go.click()
-    assert t.picker.isVisible() and "打不开" in t.picker.error.text() and not media.started
+    assert t.picker.isVisible() and not media.started
+    assert t.picker.error.text() == "无法读取所选文件，请更换有效的本地音视频或字幕文件。"
     cleanup(panel)
 
 
@@ -145,7 +155,7 @@ def test_system_media_shows_state_only_and_unknown_progress(qapp, prefs):
     c = t.card
     assert c.time.text() == "进度未知" and c.bar.fraction is None
     assert not shown(c.play, panel) and not shown(c.halt, panel)
-    assert "在原来的软件里控制" in c.status.text() and c.source_label.text() == "Spotify"
+    assert c.status.text() == "正在播放 · 请在原播放器中控制播放" and c.source_label.text() == "Spotify"
     assert c.title.full == "晚风 — 某乐队"
     c.close_button.click()
     assert media.local_player.player.calls == []   # never touches another app's playback
@@ -173,7 +183,7 @@ def test_movie_is_minimal_and_reactions_are_small_bubbles(qapp, prefs):
     t.picker.kind.buttons[1].click()
     picks.append("C:/片/夜航.mp4")
     t.picker.choose.click()
-    assert t.picker.go.text() == "一起看" and t.picker.choose_text.text() == "加字幕（可选）"
+    assert t.picker.go.text() == "一起看" and t.picker.choose_text.text() == "附加字幕（可选）"
     t.picker.go.click()
     assert media.started == [("local_player", "movie")]
     assert len(FakeVideo.made) == 1 and media.local_player.player.output is FakeVideo.made[0].video
@@ -213,7 +223,7 @@ def test_errors_flash_and_end_cleanly(qapp, prefs):
     media.stop()
     media.error.emit("connection_lost")
     assert not shown(t.card, panel)
-    assert panel.toast.isVisible() and "断了" in panel.toast.text
+    assert panel.toast.isVisible() and panel.toast.text == "服务器连接已断开，当前会话已结束。"
     assert not any(isinstance(i, ReactionBubble) for i in panel.chat.items)
     cleanup(panel)
 
@@ -240,6 +250,123 @@ def test_turning_off_in_settings_ends_session(qapp, prefs):
     cleanup(panel)
 
 
+@pytest.mark.parametrize(("config_enabled", "saved_enabled", "initial_enabled"), [
+    (None, None, True),
+    (False, None, False),
+    (False, True, True),
+    (None, False, False),
+])
+def test_device_launch_and_settings_share_one_media_switch(
+        prefs, tmp_path, monkeypatch, config_enabled, saved_enabled, initial_enabled):
+    from companion_desktop.client import audio, config, launcher, shared_media
+    from companion_desktop.client.connection import Link
+    from companion_desktop.client.controller import Controller
+    from companion_desktop.client.device_backend import DeviceBackend
+    from companion_desktop.ui.settings import Prefs
+    from test_shared_media import REF, LocalSource, MediaHost, settle
+
+    class Source(LocalSource):
+        def load(self, _path):
+            self.set_item(position_ms=0, status="paused")
+
+        def play(self):
+            self.set_item(status="playing")
+
+        def stop(self):
+            self.set_item(status="paused", position_ms=0)
+
+    local_player = Mock(side_effect=Source)
+    host = MediaHost()
+    monkeypatch.setattr(shared_media, "LocalPlayer", local_player)
+    monkeypatch.setattr(DeviceBackend, "_shared_media_request", host)
+    monkeypatch.setattr(DeviceBackend, "_end_screen", Mock())
+    monkeypatch.setattr(Controller, "start", Mock())
+    monkeypatch.setattr(audio, "Player", Mock(return_value=None))
+    if saved_enabled is not None:
+        prefs.set("together_enabled", saved_enabled)
+
+    def isolated_prefs(**kwargs):
+        result = Prefs("CompanionDesktopTest", tmp_path.name, **kwargs)
+        result.store = prefs.store
+        return result
+
+    monkeypatch.setattr(launcher, "Prefs", isolated_prefs)
+    client_file = tmp_path / "client.json"
+    local_config = {"server": {"device_session": True, "api_path": "/desktop"},
+                    "subtitle": {"enabled": False}, "data_dir": str(tmp_path)}
+    if config_enabled is not None:
+        local_config["shared_media_enabled"] = config_enabled
+    client_file.write_text(json.dumps(local_config), encoding="utf-8")
+
+    launch = launcher.Launch(None)
+    launch.cfg = config.load(client_file)
+    assert launch.cfg["shared_media_enabled"] is (config_enabled is None)
+    launch.character = Character("测试")
+    launch.card = SimpleNamespace(set_step=Mock())
+    launch.link = Link(launch.cfg["server"], Mock())
+    launch._key = "synthetic"
+    launch._connected("http://127.0.0.1", None)
+    controller = launch.controller
+    backend = controller.backend
+    media = backend.shared_media
+    discover = AsyncMock(return_value=())
+    monkeypatch.setattr(media._system, "discover", discover)
+
+    try:
+        backend.history_ready = True
+        backend.session.session = REF.copy()
+        backend.session._grant = frozenset({"speak"})
+        backend.session._set_capabilities(permissions=["speak"])
+        backend.session._set_connection("connected", generation=REF["generation"])
+        controller.open_settings(PAGES.index("一起听看"))
+        settings, together = controller.settings, controller.together
+        toggle = settings.together_toggle
+        assert toggle.isEnabled() and toggle.isChecked() is initial_enabled
+        assert together.media is media
+        assert settings.together_note.isHidden() and not settings.together_note.text()
+        assert (together.reason() is None) is initial_enabled
+        backend.loop.run_until_complete(settle())
+        assert not host.calls and not media._timer.isActive() and media._poll_task is None
+        assert backend.media_transport is None and media._system._worker is None
+        local_player.assert_not_called()
+        discover.assert_not_called()
+
+        if not initial_enabled:
+            toggle.click()
+        controller.panel.show()
+        together.open()
+        backend.loop.run_until_complete(settle())
+        discover.assert_awaited_once()
+        together.picker.close_layer()
+        assert media._poll_task is None and media._system._worker is None
+        local_player.assert_not_called()
+        choice = {"kind": "music", "source": "local_player", "path": "test.mp3", "system_id": None}
+        assert together.begin(choice)
+        backend.loop.run_until_complete(settle())
+        assert media.active and host.calls[0][0] == "start"
+        toggle.click()
+        assert not media.active and not together.active and not media._timer.isActive()
+        assert media._local_player is None
+        assert not together.begin(choice)
+        assert together.picker.blocked_text.text() == "此功能已在设置中关闭，请前往“设置 → 一起听看”开启。"
+        backend.loop.run_until_complete(settle())
+        assert host.calls[-1][0] == "stop"
+
+        toggle.click()
+        assert toggle.isChecked() and controller.prefs.get("together_enabled")
+        assert together.reason() is None and not together.picker.blocked_text.text()
+        assert settings.together_note.isHidden() and not settings.together_note.text()
+        assert together.begin(choice)
+        backend.loop.run_until_complete(settle())
+        assert [operation for operation, _ in host.calls].count("start") == 2
+        assert local_player.call_count == 2
+    finally:
+        controller.quitting = True
+        controller.settings.close()
+        backend.close(0)
+        cleanup(controller.panel)
+
+
 def test_tray_and_settings_entries(ctl):
     tray = Tray(ctl.character, ctl.title, ctl.state)
     ctl.attach_tray(tray)
@@ -247,7 +374,7 @@ def test_tray_and_settings_entries(ctl):
     assert ctl.together.picker.isVisible()
     ctl.together.active = True
     ctl._together_active(True)
-    assert tray.a_together.text().startswith("正在一起听")
+    assert tray.a_together.text() == "一起听中 · 显示主面板"
     w = SettingsWindow(ctl.character, ctl.prefs, ctl.state)
     w.show_page(PAGES.index("一起听看"))
     texts = [lab.text() for lab in w.stack.currentWidget().findChildren(type(w.version))]
@@ -262,7 +389,7 @@ def test_helpers():
     assert progress_text({"position_ms": None}) == "进度未知"
     assert progress_text({"position_ms": 5_000, "duration_ms": None}) == "0:05"
     assert app_name("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic") == "ZuneMusic"
-    assert app_name("Spotify.exe") == "Spotify" and app_name("") == "未知软件"
+    assert app_name("Spotify.exe") == "Spotify" and app_name("") == "未知播放器"
 
 
 def test_binds_to_real_shared_media(qapp, prefs, monkeypatch, tmp_path):
@@ -419,8 +546,10 @@ def test_file_dialog_does_not_block_timers(qapp, prefs):
 
 
 def test_privacy_line_lists_what_is_sent():
-    for word in ("标题", "音乐还是电影", "播放来源", "播放或暂停", "进度", "已去掉网址", "声音大小的数值", "歌手名"):
-        assert word in together_privacy(False)
+    base = ("仅发送标题、媒体类型、播放来源、播放状态、当前进度、当前字幕或歌词（已过滤网址）及音量数值；"
+            "系统播放器会附加歌手信息。音频与视频文件本身均保留在本地。")
+    assert together_privacy(False) == base + "画面内容亦保留在本地，不作上传。"
+    assert together_privacy(True) == base + "使用桌面播放器观看影片时，在画面切换、暂停或您发言后，可能附加发送一张低分辨率截帧。"
 
 
 def test_frame_glance_setting_updates_privacy(ctl):
@@ -443,7 +572,8 @@ def test_frame_glance_settings_disable_remote_cleartext(ctl):
     ctl.backend.base = "http://192.0.2.1"
     ctl.open_settings(PAGES.index("一起听看"))
     assert not ctl.settings.glance_toggle.isEnabled()
-    assert ctl.settings.glance_note.isVisible() and "HTTPS" in ctl.settings.glance_note.text()
+    assert ctl.settings.glance_note.isVisible()
+    assert ctl.settings.glance_note.text() == "参考画面功能需通过加密或本机连接使用，当前连接方式已自动禁用此项。"
     assert ctl.settings.glance_privacy.text() == together_privacy(False)
     ctl._link_up("https://example.test")
     assert ctl.settings.glance_toggle.isEnabled() and ctl.settings.glance_toggle.isChecked()

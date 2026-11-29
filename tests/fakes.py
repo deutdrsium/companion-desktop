@@ -167,6 +167,9 @@ class FakeMedia(QObject):
         self.refreshed += 1
         self.sources_changed.emit(self.sources)
 
+    def release_idle_sources(self):
+        pass
+
     def load_local(self, path, timed_text=None):
         if path.endswith(".bad"):
             raise ValueError("local_file_required")

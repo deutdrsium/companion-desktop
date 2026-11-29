@@ -21,7 +21,7 @@ from .widgets import Card, button, label, set_label_color, shadow
 
 KIND = {"music": "音乐", "movie": "电影"}
 VERB = {"music": "一起听", "movie": "一起看"}
-SOURCE = {"local_player": "桌面播放器", "system_media": "正在播放的软件"}
+SOURCE = {"local_player": "桌面播放器", "system_media": "系统播放器"}
 SOURCES = ("local_player", "system_media")
 KINDS = ("music", "movie")
 MEDIA_FILTER = "音频或视频 (*.mp3 *.flac *.m4a *.aac *.ogg *.wav *.mp4 *.mkv *.avi *.mov *.webm *.wmv);;所有文件 (*)"
@@ -29,14 +29,14 @@ TEXT_FILTER = "字幕或歌词 (*.srt *.lrc)"
 
 # error reason -> what the owner reads
 ERRORS = {
-    "unauthorized": "这台设备没有对话授权，一起听/看已结束。",
-    "no_media": "还没选好要播放的内容。",
-    "system_media_unavailable": "读不到 Windows 正在播放的软件。",
-    "disabled": "主机没有开启一起听/看。",
-    "stale_session": "桌面会话已更换，一起听/看已结束。",
-    "unsupported_protocol": "主机版本不支持一起听/看。",
-    "busy": "主机那边已经有一段一起听/看在进行。",
-    "connection_lost": "和服务器的连接断了，一起听/看已结束。",
+    "unauthorized": "当前设备未获得对话授权，会话已结束。",
+    "no_media": "请先选择播放内容。",
+    "system_media_unavailable": "未能读取系统当前播放状态。",
+    "disabled": "服务端尚未启用一起听/看功能。",
+    "stale_session": "桌面会话已变更，当前会话已结束。",
+    "unsupported_protocol": "当前服务端版本暂不支持一起听/看。",
+    "busy": "服务端已有进行中的一起听/看会话。",
+    "connection_lost": "服务器连接已断开，当前会话已结束。",
 }
 
 
@@ -169,7 +169,7 @@ class NowPlayingCard(Card):
         self.compact_bar = Progress()
         self.compact_bar.setFixedHeight(3)
         v.addWidget(self.compact_bar)
-        self.setAccessibleName("正在一起听/看")
+        self.setAccessibleName("一起听/看进行中")
         self.set_collapsed(False)
 
     def set_collapsed(self, collapsed, emit=False):
@@ -236,7 +236,7 @@ class NowPlayingCard(Card):
         elif local:
             text = "" if playing else "已暂停"
         else:
-            text = ("正在播放" if playing else "已暂停") + " · 在原来的软件里控制播放"
+            text = ("正在播放" if playing else "已暂停") + " · 请在原播放器中控制播放"
         self.status.setText(text)
 
 
@@ -260,7 +260,7 @@ class TogetherPicker(Layer):
         v.setContentsMargins(18, 16, 18, 14)
         v.setSpacing(10)
         v.addWidget(label("一起听 / 一起看", "title"))
-        self.intro = label(f"{name}陪你听歌或看电影，偶尔轻声说一两句。播放仍由你控制。", "caption", "ink3", wrap=True)
+        self.intro = label("同步陪伴听歌或观影，并在合适时机轻声回应。播放进度始终由您控制。", "caption", "ink3", wrap=True)
         v.addWidget(self.intro)
         self.blocked = QWidget()
         self.blocked.setObjectName("Blocked")
@@ -270,7 +270,7 @@ class TogetherPicker(Layer):
         bv = QVBoxLayout(self.blocked)
         bv.setContentsMargins(12, 9, 12, 9)
         bv.setSpacing(2)
-        self.blocked_title = label("现在还不能开始", "label", st["fg"], bold=True)
+        self.blocked_title = label("当前无法开始", "label", st["fg"], bold=True)
         self.blocked_text = label("", "caption", st["fg"], wrap=True)
         bv.addWidget(self.blocked_title)
         bv.addWidget(self.blocked_text)
@@ -281,7 +281,7 @@ class TogetherPicker(Layer):
         fv.setSpacing(10)
         self.kind = Segmented(["一起听 · 音乐", "一起看 · 电影"])
         self.kind.select(0)
-        self.source = Segmented(["桌面播放器", "正在播放的软件"])
+        self.source = Segmented(["桌面播放器", "系统播放器"])
         self.source.picked.connect(lambda _i: self._render())
         self.kind.picked.connect(lambda _i: self._render())
         fv.addWidget(self.kind, 0, Qt.AlignLeft)
@@ -295,11 +295,11 @@ class TogetherPicker(Layer):
         self.choose = button("选择文件…", "secondary")
         self.choose.clicked.connect(self._choose)
         fr.addWidget(self.choose)
-        self.file_label = Elided("还没选文件", "caption", "ink3")
+        self.file_label = Elided("尚未选择文件", "caption", "ink3")
         fr.addWidget(self.file_label, 1)
         lv.addLayout(fr)
         tr = QHBoxLayout()
-        self.choose_text = button("加字幕或歌词（可选）", "ghost", tip="选择 SRT 或 LRC 文件")
+        self.choose_text = button("附加字幕或歌词（可选）", "ghost", tip="选择 SRT 或 LRC 文件")
         self.choose_text.clicked.connect(self._choose_text)
         tr.addWidget(self.choose_text)
         self.text_label = Elided("", "caption", "ink3")
@@ -312,7 +312,7 @@ class TogetherPicker(Layer):
         sv.setContentsMargins(0, 0, 0, 0)
         sv.setSpacing(4)
         sh = QHBoxLayout()
-        sh.addWidget(label("Windows 报告正在播放：", "caption", "ink2"))
+        sh.addWidget(label("当前系统播放来源：", "caption", "ink2"))
         sh.addStretch(1)
         self.refresh_button = button("刷新", "ghost")
         self.refresh_button.clicked.connect(self.refresh)
@@ -321,7 +321,7 @@ class TogetherPicker(Layer):
         self.list = QVBoxLayout()
         self.list.setSpacing(2)
         sv.addLayout(self.list)
-        self.empty = label("现在没有软件在报告播放。先在播放器里开始播放，再点“刷新”。", "caption", "ink3", wrap=True)
+        self.empty = label("暂未检测到正在播放的媒体，请先在播放器中开始播放后点击“刷新”。", "caption", "ink3", wrap=True)
         sv.addWidget(self.empty)
         self.choices = []
         fv.addWidget(self.system)
@@ -389,7 +389,7 @@ class TogetherPicker(Layer):
         local = values["source"] == "local_player"
         self.local.setVisible(local)
         self.system.setVisible(not local)
-        self.choose_text.setText("加歌词（可选）" if values["kind"] == "music" else "加字幕（可选）")
+        self.choose_text.setText("附加歌词（可选）" if values["kind"] == "music" else "附加字幕（可选）")
         for b, s in zip(self.choices, self.sources):
             b.setProperty("on", "true" if s["id"] == self.system_id else "false")
             b.style().unpolish(b)
@@ -419,7 +419,7 @@ class TogetherPicker(Layer):
             self.dialog = None
 
     def _choose(self):
-        self.pick("选择要一起听/看的文件", MEDIA_FILTER, self._chosen)
+        self.pick("选择本地音视频文件", MEDIA_FILTER, self._chosen)
 
     def _chosen(self, path):
         if path:
@@ -462,13 +462,13 @@ class TogetherPicker(Layer):
 
 def app_name(label_text):
     """Windows reports an app id such as ``Spotify.exe`` or ``Microsoft.ZuneMusic_8wekyb3d8bbwe!App``."""
-    text = str(label_text or "").strip() or "未知软件"
+    text = str(label_text or "").strip() or "未知播放器"
     text = text.split("!")[0]
     if "_" in text and "." in text:
         text = text.split("_")[0].split(".")[-1]
     if text.lower().endswith(".exe"):
         text = text[:-4]
-    return text or "未知软件"
+    return text or "未知播放器"
 
 
 class VideoWindow(QWidget):
@@ -527,7 +527,8 @@ class Together(QObject):
         # (owner, signal name, slot): kept so they can be cut when the panel goes
         self.links = [(prefs, "changed", self._pref), (state, "changed", lambda _s: self._reason())]
         if media is not None:
-            self.links += [(media, "state_changed", lambda _s: self._sync()), (media, "item_changed", self._item),
+            self.links += [(self.picker, "closed", media.release_idle_sources),
+                           (media, "state_changed", lambda _s: self._sync()), (media, "item_changed", self._item),
                            (media, "sources_changed", lambda s: self.picker.set_sources(s)),
                            (media, "reaction", self._reaction), (media, "reaction_cancelled", self.cancel_reaction),
                            (media, "error", self._error)]
@@ -543,12 +544,12 @@ class Together(QObject):
         if self.unavailable:
             return self.unavailable
         if not ignore_pref and not self.prefs.get("together_enabled"):
-            return "一起听/看已在设置里关掉。到“设置 → 一起听看”里打开。"
+            return "此功能已在设置中关闭，请前往“设置 → 一起听看”开启。"
         if not ignore_pref and self.state.connection != "connected":
-            return "连上服务器以后才能开始。"
+            return "请等待服务器连接恢复后再开始。"
         if self.state.permissions is not None and "speak" not in self.state.permissions:
-            return (f"这台设备还没有对话（speak）授权，{self.name}没法陪你一起听/看。"
-                    "请在主机上授权后，到“设置 → 连接”里点“重新连接”。")
+            return (f"当前设备尚未获得对话授权，暂无法与{self.name}一起听/看。"
+                    "请在管理端授权后，前往“设置 → 连接”点击“重新连接”。")
         return None
 
     def _reason(self):
@@ -564,13 +565,12 @@ class Together(QObject):
             self.card.set_collapsed(False)
             self.card.show()
             return
-        if self.media is not None and self.reason() is None:
-            self.media.refresh_sources()
+        self._refresh()
         self._reason()
         self.picker.open()
 
     def _refresh(self):
-        if self.media is not None:
+        if self.media is not None and self.reason() is None:
             self.media.refresh_sources()
 
     def begin(self, choice):
@@ -585,11 +585,15 @@ class Together(QObject):
                 m.select_system(choice["system_id"])
                 if choice.get("timed_text"):
                     m.set_timed_text(choice["timed_text"])
-        except (OSError, ValueError, UnicodeError):
-            self.picker.set_error("这个文件打不开。请换一个本地音频、视频或字幕文件。" if source == "local_player"
-                                  else "这个软件已经不在播放了，点“刷新”再选一次。")
+        except (ImportError, OSError, ValueError, UnicodeError):
+            if source == "local_player":
+                m.release_idle_sources()
+            self.picker.set_error("无法读取所选文件，请更换有效的本地音视频或字幕文件。" if source == "local_player"
+                                  else "所选播放器已停止播放，请点击“刷新”后重新选择。")
             return False
         if not m.start(source, kind):
+            if source == "local_player":
+                m.release_idle_sources()
             if not self.picker.error.text():
                 self.picker.set_error(ERRORS["no_media"])
             return False
@@ -621,12 +625,9 @@ class Together(QObject):
 
     def end(self, from_video=False):
         """End sharing. The desktop player is ours, so it stops too; other apps keep playing."""
-        m = self.media
-        if m is not None:
-            m.stop()
-            if self.source == "local_player":
-                m.local_player.player.stop()
         self._close_video(from_video)
+        if self.media is not None:
+            self.media.stop()
         self._sync()
 
     def _close_video(self, from_video=False):
@@ -652,11 +653,13 @@ class Together(QObject):
         m, self.panel = self.media, None
         if m is not None and sip.isdeleted(m):
             m = None
-        if m is not None and self.active:
-            m.stop()
-            if self.source == "local_player":
-                m.local_player.player.stop()
         self._close_video()
+        if m is not None:
+            if self.active:
+                m.stop()
+                if self.source == "local_player":
+                    m.local_player.player.stop()
+            m.release_idle_sources()
         self.active = False
 
     def _halt(self):
@@ -685,6 +688,8 @@ class Together(QObject):
                 if self.source == "local_player" and self.media is not None:
                     self.media.local_player.player.stop()
                 self._close_video()
+                if self.media is not None:
+                    self.media.release_idle_sources()
                 for bubble in list(self.reactions.values()):
                     self.panel.chat.remove_item(bubble)
                 self.reactions.clear()
@@ -724,7 +729,7 @@ class Together(QObject):
             self.panel.chat.remove_item(bubble)
 
     def _error(self, reason):
-        text = ERRORS.get(reason, "一起听/看遇到问题，已结束。")
+        text = ERRORS.get(reason, "一起听/看发生异常，会话已结束。")
         if self.picker.isVisible():
             self.picker.set_error(text)
         else:
@@ -732,9 +737,12 @@ class Together(QObject):
         self._sync()
 
     def _pref(self, key, value):
-        if key == "together_enabled" and not value and self.active:
-            self.end()
         if key == "together_enabled":
+            if not value:
+                if self.active:
+                    self.end()
+                elif self.media is not None:
+                    self.media.release_idle_sources()
             self._reason()
         elif key == "together_source" and not self.picker.isVisible():
             self.picker.set_source(value)

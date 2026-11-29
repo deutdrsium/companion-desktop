@@ -18,8 +18,8 @@ PRESENCE = ("idle", "listening", "thinking", "speaking", "interrupted")
 CONNECTION = ("connecting", "connected", "offline")
 CONNECTION_ERRORS = {
     "disabled": "服务器已关闭桌面会话",
-    "unauthorized": "设备绑定或连接凭据未获授权",
-    "unsupported_protocol": "服务器不支持桌面会话协议",
+    "unauthorized": "当前设备尚未完成授权绑定",
+    "unsupported_protocol": "当前服务器版本不支持桌面会话",
 }
 
 
@@ -99,14 +99,14 @@ class SessionState(QObject):
         if s == "offline":
             if self.connection_closed:
                 return CONNECTION_ERRORS.get(self.reason, "桌面会话已关闭")
-            return "连接断开 · 正在重连"
+            return "连接已断开 · 正在重连"
         if self.connection == "connected" and not self.can_send:
-            return "设备未获对话授权"
+            return "当前设备未获得对话授权"
         if s == "observing":
-            return "正在看当前窗口"
+            return "正在观察当前窗口"
         if s == "thinking":
             w = self.waited_s
-            return f"在想 · 已等 {w} 秒" if w * 1000 >= MOTION.thinking_hint_after else "在想…"
+            return f"正在思考 · 已等待 {w} 秒" if w * 1000 >= MOTION.thinking_hint_after else "正在思考…"
         return STATE[s]["label"]
 
     @property

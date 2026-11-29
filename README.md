@@ -36,9 +36,11 @@ contract for host integrations that install the wheel into their runtime.
 
 ### Shared media
 
-Set `shared_media_enabled` to `true` in local client config alongside
-`server.device_session`. The host must also enable shared media and grant `speak`.
-The controller then exposes `Controller.shared_media`. A user action must call
+Shared media is on by default with `server.device_session` enabled. The local
+`shared_media_enabled` config sets the initial switch value, and the Together
+settings switch takes precedence once changed. The host must also enable shared
+media and grant `speak`. The controller exposes `Controller.shared_media` for
+device sessions. A user action must call
 `start(source, kind)` for each shared session. `stop()` ends sharing. Playback
 controls continue to belong to the selected player.
 

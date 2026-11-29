@@ -41,7 +41,7 @@ class Header(QWidget):
         v.addWidget(status)
         v.addStretch(1)
         h.addLayout(v, 1)
-        self.eye = IconButton("eye", f"{character.name}能看到什么", tint=STATE["observing"]["ring"])
+        self.eye = IconButton("eye", "屏幕观察", tint=STATE["observing"]["ring"])
         self.together = IconButton("note", "一起听 / 一起看")
         self.pin = IconButton("pin", "窗口置顶")
         self.more = IconButton("more", "更多")
@@ -173,28 +173,28 @@ class Panel(QWidget):
         c.set_blocked(not state.can_send)
         s = state.state
         if s == "offline":
-            c.set_hint("连上以后可以发送，你写的内容会留着")
+            c.set_hint("连接恢复后即可发送，当前输入内容已保留")
         elif s == "connecting":
-            c.set_hint("连上以后可以发送")
+            c.set_hint("连接恢复后即可发送")
         elif not state.can_send:
-            c.set_hint("设备未获对话授权，你写的内容会留着")
+            c.set_hint("当前设备尚未获得对话授权，输入内容已保留")
         elif state.presence == "thinking":
-            c.set_hint("比平时慢一些 · 网络或模型在排队，按 Esc 可以取消" if state.slow
-                       else f"{name}在想 · 按 Esc 或点 ■ 可以取消")
+            c.set_hint("响应较慢，请稍候 · 按 Esc 可取消" if state.slow
+                       else f"{name}正在思考 · 按 Esc 或点击停止可取消")
         elif state.presence == "speaking":
-            c.set_hint(f"{name}在说 · 直接输入会先让她停下")
+            c.set_hint(f"{name}正在朗读 · 输入内容将自动停止朗读")
         else:
             c.set_hint(None)
         if self.chat.thinking is not None:
             self.chat.thinking.set_waited(state.waited_s)
         if s == "offline":
             retry = state.retry_in_s
-            when = f"（第 {state.attempt} 次，{retry} 秒后）" if retry else (
-                f"（第 {state.attempt} 次）" if state.attempt else "")
+            when = f"（第 {state.attempt} 次尝试，{retry} 秒后重试）" if retry else (
+                f"（第 {state.attempt} 次尝试）" if state.attempt else "")
             if state.connection_closed:
                 self.banner.show_message("offline", "桌面会话已关闭", state.status_text(), "立即重连")
             else:
-                self.banner.show_message("offline", "和服务器的连接断了", f"正在重连{when}。", "立即重连")
+                self.banner.show_message("offline", "服务器连接已断开", f"正在重连{when}。", "立即重连")
             self.banner_wrap.show()
             if state.connection_closed:
                 self.countdown.stop()
@@ -213,7 +213,7 @@ class Panel(QWidget):
     def more_menu(self):
         m = QMenu(self)
         m.addAction("设置…", lambda: self.open_settings.emit(0))
-        m.addAction("复制 VTS 字幕地址", self.copy_subtitle_url.emit)
+        m.addAction("复制字幕地址", self.copy_subtitle_url.emit)
         m.addAction("声音…", lambda: self.open_settings.emit(1))
         m.addAction("一起听 / 一起看…", lambda: self.header.together.click())
         m.addAction(self.study_action)

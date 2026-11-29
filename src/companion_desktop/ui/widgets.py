@@ -126,7 +126,7 @@ class Note(QWidget):
 
 
 class Toast(Chip):
-    """Floating chip that fades out (e.g. "已重新连上")."""
+    """Floating chip that fades out."""
 
     def __init__(self, parent):
         super().__init__("idle", " ", small=True, parent=parent)

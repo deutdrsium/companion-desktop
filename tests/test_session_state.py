@@ -26,9 +26,9 @@ def test_connecting_then_idle_listening_thinking_speaking(qapp):
     assert s.state == "listening"
     s.turn_sent("t1")
     assert s.state == "thinking" and s.busy
-    assert s.status_text() == "在想…"
+    assert s.status_text() == "正在思考…"
     clock.t += 4
-    assert s.status_text() == "在想 · 已等 4 秒"
+    assert s.status_text() == "正在思考 · 已等待 4 秒"
     assert not s.slow
     clock.t += 20
     assert s.slow
@@ -78,7 +78,7 @@ def test_offline_and_observing_take_precedence(qapp):
     s, clock, _ = make(qapp)
     s.set_connection("connected")
     s.set_observe(capturing=True)
-    assert s.state == "observing" and s.status_text() == "正在看当前窗口"
+    assert s.state == "observing" and s.status_text() == "正在观察当前窗口"
     s.turn_sent("t1")
     s.set_connection("offline", attempt=3, next_retry_ms=8000)
     assert s.state == "offline" and not s.can_send
@@ -86,7 +86,7 @@ def test_offline_and_observing_take_precedence(qapp):
     assert s.retry_in_s == 8
     clock.t += 3
     assert s.retry_in_s == 5
-    assert s.status_text() == "连接断开 · 正在重连"
+    assert s.status_text() == "连接已断开 · 正在重连"
 
 
 def test_progress_does_not_emit_changed(qapp):

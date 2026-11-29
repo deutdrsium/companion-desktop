@@ -26,7 +26,7 @@
     "token_file": ""
   },
   "headset_barge_in": false,
-  "shared_media_enabled": false,
+  "shared_media_enabled": true,
   "study_together_enabled": false,
   "stardew": {
     "enabled": false,

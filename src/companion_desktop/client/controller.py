@@ -110,9 +110,9 @@ class Controller(QObject):
                 self.shared_media.state_changed.connect(self._media_mic)
                 self.barge_in.speech_ended.connect(lambda: self.shared_media.set_owner_speaking(False))
         if not device:
-            off = "一起听/看需要新版桌面会话：本机设置里的 server.device_session 还没打开。"
+            off = "当前未启用新版桌面会话，暂不可使用一起听/看。"
         elif self.shared_media is None:
-            off = "一起听/看还没开启：本机设置里的 shared_media_enabled 是关闭的。打开后重启面板。"
+            off = "此功能当前不可用，请检查桌面会话连接状态。"
         else:
             off = None
         self.together = Together(self.shared_media, self.panel, prefs, self.state, character.name, off,
@@ -225,7 +225,7 @@ class Controller(QObject):
             self.panel.hide()
             if not self.prefs.get("tray_hint_shown"):
                 self.prefs.set("tray_hint_shown", True)
-                self.tray.notify_once(f"{self.character.name}还在托盘里。退出请用托盘菜单。")
+                self.tray.notify_once(f"{self.character.name}已最小化至系统托盘，如需退出请使用托盘菜单。")
             return False
         self.quit()
         return True
@@ -262,6 +262,7 @@ class Controller(QObject):
             s.reconnect.connect(self.reconnect_now)
             s.open_logs.connect(self.open_logs)
             s.copy_subtitle_url.connect(self.copy_subtitle_url)
+            s.together_toggle.setEnabled(self.shared_media is not None)
             self.settings = s
         self.settings.set_observe_switches(self.periodic, False)
         self.settings.set_together_note(self.together.reason(ignore_pref=True))
@@ -306,7 +307,7 @@ class Controller(QObject):
         if not self.study_timer.isActive():
             self.study_timer.start()
         if study.state == "starting":
-            self.panel.study_status.setText("正在开始一起学习…")
+            self.panel.study_status.setText("正在开启一起学习…")
             return
         hours, rest = divmod(max(0, int(study.clock() - session.started_at)), 3600)
         minutes, seconds = divmod(rest, 60)
@@ -322,7 +323,7 @@ class Controller(QObject):
 
     def copy_subtitle_url(self):
         if self.subtitles is None:
-            self.panel.flash("offline", "字幕服务没有启动")
+            self.panel.flash("offline", "字幕服务未启动")
             return
         QApplication.clipboard().setText(self.subtitles.item_url)
         self.panel.flash("idle", "已复制字幕地址")
@@ -358,6 +359,8 @@ class Controller(QObject):
 
     # ------------------------------------------------------------ state reactions
     def _state_changed(self, state):
+        if self.settings is not None:
+            self.settings.set_together_note(self.together.reason(ignore_pref=True))
         if state.presence == "idle" and self.reading is not None and self.reading.mode == "interrupted":
             self.reading.set_mode("stopped")
             self.reading = None
@@ -383,7 +386,7 @@ class Controller(QObject):
 
     def _history_failed(self):
         self.ready = True
-        self.panel.chat.add_note("offline", "聊天记录暂时读不到，新的对话不受影响")
+        self.panel.chat.add_note("offline", "历史消息暂不可用，不影响正常发送新消息")
 
     # ------------------------------------------------------------ turns
     def send(self, text):
@@ -396,7 +399,7 @@ class Controller(QObject):
         if self.active_turn is not None and (self.device or self.state.presence == "thinking"):
             bubble = self.panel.chat.add_user(text, None)
             bubble.set_receipt("queued")
-            bubble.meta_label.setText("等上一条处理完再发" if self.device else "等她回答后再发")
+            bubble.meta_label.setText("等待上一条完成后发送" if self.device else "等待回复完成后发送")
             self.outbox.append(bubble)
             return
         bubble = self.panel.chat.add_user(text, None)
@@ -424,7 +427,7 @@ class Controller(QObject):
         if self.reading is not None and self.reading.mode == "interrupted":
             self.reading.set_mode("stopped")
             self.reading = None
-        self.panel.chat.show_thinking()
+        self.panel.chat.show_thinking(self.character.name)
         self.panel.chat.scroll_to_bottom()
         if self.device:
             if self.reading is not None:
@@ -447,7 +450,7 @@ class Controller(QObject):
             return
         if self.state.presence in ("thinking", "speaking") or (self.device and self.active_turn is not None):
             bubble.set_receipt("queued")
-            bubble.meta_label.setText("等上一条处理完再发" if self.device else "等她回答后再发")
+            bubble.meta_label.setText("等待上一条完成后发送" if self.device else "等待回复完成后发送")
             self.outbox.append(bubble)
             return
         self._dispatch(bubble, resent=True)
@@ -520,9 +523,9 @@ class Controller(QObject):
                 self.resend.append(bubble)
         elif reason in {"rejected", "busy", "unauthorized", "invalid_request", "invalid_config", "result_unknown"}:
             bubble.set_receipt("failed")
-            detail = {"busy": "上一条还在处理", "unauthorized": "设备未获对话授权",
-                      "invalid_request": "发送内容不符合要求", "invalid_config": "重发内容与原消息不一致",
-                      "result_unknown": "无法确认处理结果"}.get(reason)
+            detail = {"busy": "上一条消息仍在处理中", "unauthorized": "当前设备未获得对话授权",
+                      "invalid_request": "消息内容格式不符合要求", "invalid_config": "重发内容与原消息不符",
+                      "result_unknown": "暂无法确认处理结果"}.get(reason)
             if detail:
                 bubble.meta_label.setText(detail)
             if reason != "result_unknown":
@@ -532,7 +535,7 @@ class Controller(QObject):
             clean = visible_text(partial)
             if clean:
                 self.panel.chat.add_reply(clean, [clean]).set_mode("plain")
-            self.panel.chat.add_note("offline", "回复中断了，可以再问一次")
+            self.panel.chat.add_note("offline", "回复意外中断，请重新发送")
         self._flush_outbox()
 
     def _flush_outbox(self):
@@ -801,7 +804,7 @@ class Controller(QObject):
             outcome = self.backend.cancel(turn_id)
             self.panel.chat.hide_thinking()
             if turn is not None:
-                turn["bubble"].meta_label.setText("已取消" if outcome == "cancelled" else "已取消 · 可能仍会回复")
+                turn["bubble"].meta_label.setText("已取消" if outcome == "cancelled" else "已取消 · 服务端可能继续完成回复")
             self.stop_speech()
             self.state.interrupted()
             self._flush_outbox()
@@ -926,8 +929,8 @@ class Controller(QObject):
             self.shared_media.set_frame_glance(self.prefs.get("together_frame_glance"))
         self._update_glance_settings()
         stamp = time.strftime("%H:%M")
-        self.panel.chat.add_note("idle", f"{stamp} 已重新连上")
-        self.panel.flash("idle", f"已重新连上 · {stamp}")
+        self.panel.chat.add_note("idle", f"{stamp} 连接已恢复")
+        self.panel.flash("idle", f"连接已恢复 · {stamp}")
         if self.periodic:
             self.obs_gen += 1
             self.backend.screen(self.obs_gen, "start")
@@ -937,7 +940,7 @@ class Controller(QObject):
                 self._dispatch(bubble, resent=True)
             else:
                 bubble.set_receipt("queued")
-                bubble.meta_label.setText("等她回答后再发")
+                bubble.meta_label.setText("等待回复完成后发送")
                 self.outbox.append(bubble)
 
     def _update_glance_settings(self):
@@ -1007,14 +1010,14 @@ class Controller(QObject):
 
     def look_now(self):
         if not self.state.can_send:
-            self.panel.flash("offline", "连上以后才能看")
+            self.panel.flash("offline", "请等待服务器连接恢复后再试")
             return
         if self.one_shot_active:
             return
         self.one_shot_active = True
         self.panel.popover.set_busy(True)
         self.state.set_observe(capturing=True)
-        self.panel.chat.add_note("observing", f"{self.character.name}正在看当前窗口 · 只看这一次")
+        self.panel.chat.add_note("observing", "正在观察当前窗口（单次）")
         if self.server_enabled:
             self.backend.screen(self.obs_gen, "observe")
         else:
@@ -1056,8 +1059,8 @@ class Controller(QObject):
         if state in ("observed", "skipped", "waiting"):
             self.panel.popover.add_result(state)
             if was_one_shot:
-                text = {"observed": "看过了当前窗口", "skipped": "这个窗口被跳过了",
-                        "waiting": "刚看过，5 分钟内不会再看"}[state]
+                text = {"observed": "已完成当前窗口观察", "skipped": "已跳过当前窗口",
+                        "waiting": "观察冷却中，5 分钟内不会重复触发"}[state]
                 self.panel.chat.add_note("observing" if state == "observed" else "interrupted", text)
                 if not self.periodic:
                     self.one_shot_stop.start(ONE_SHOT_HOLD_MS)
@@ -1068,9 +1071,9 @@ class Controller(QObject):
         self.panel.popover.add_result("failed")
         self.one_shot_pending = False
         if was_one_shot:
-            self.panel.chat.add_note("offline", "这次没看成，识屏暂不可用")
+            self.panel.chat.add_note("offline", "本次观察未能完成，画面识别暂不可用")
         if self.periodic or self.server_enabled:
-            self._observation_off(reason="识屏暂不可用，已关闭观察")
+            self._observation_off(reason="画面识别暂不可用，已自动关闭观察")
 
     def _observation_off(self, reason=None, notify=True):
         was = self.periodic or self.server_enabled or self.one_shot_pending
@@ -1094,6 +1097,6 @@ class Controller(QObject):
             self.guard.stop()
             return
         if desktop_locked():
-            self._observation_off(reason="电脑已锁屏，观察已关闭")
+            self._observation_off(reason="系统已锁屏，屏幕观察已自动关闭")
         elif not vts_running():
-            self._observation_off(reason="VTube Studio 已退出，观察已关闭")
+            self._observation_off(reason="VTube Studio 已退出，屏幕观察已自动关闭")

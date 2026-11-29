@@ -15,7 +15,7 @@ from .widgets import Divider, Note, button, label, set_label_color
 BUBBLE_RATIO = 0.78
 DIVIDER_GAP_S = 5 * 60
 RENDER_LIMIT = 300   # beyond this many items ...
-RENDER_KEEP = 200    # ... keep only the newest, offer "加载更早的"
+RENDER_KEEP = 200    # ... keep only the newest, offer "加载更早的消息"
 
 
 def _bubble_frame(companion):
@@ -89,7 +89,7 @@ class UserBubble(_Row):
         self.at = at
         self.plain = text
         self.body.setText(_para(_esc(text), voice=False))
-        self.body.setAccessibleName("你说：" + text)
+        self.body.setAccessibleName("我：" + text)
         self.meta = QWidget()
         mh = QHBoxLayout(self.meta)
         mh.setContentsMargins(0, 0, 0, 0)
@@ -97,7 +97,7 @@ class UserBubble(_Row):
         mh.addStretch(1)
         self.meta_label = label("", "caption", "ink3")
         mh.addWidget(self.meta_label)
-        self.retry_button = button("重试", "ghost", tip="重新发送这条消息")
+        self.retry_button = button("重试", "ghost", tip="重新发送")
         self.retry_button.clicked.connect(lambda: self.retry.emit(self))
         mh.addWidget(self.retry_button)
         self.col.addWidget(self.meta, 0, Qt.AlignRight)
@@ -108,7 +108,7 @@ class UserBubble(_Row):
         self.receipt = receipt
         stamp = time.strftime("%H:%M", time.localtime(self.at)) if self.at else ""
         text = {"history": "", "sending": "发送中…", "delivered": f"{stamp} · 已送达",
-                "failed": "没送达", "resent": f"{stamp} · 已重发", "queued": "连上后发送"}[receipt]
+                "failed": "发送失败", "resent": f"{stamp} · 已重发", "queued": "重连后自动发送"}[receipt]
         self.meta_label.setText(text)
         set_label_color(self.meta_label, theme.ERROR_FG if receipt == "failed" else "ink3")
         self.retry_button.setVisible(receipt == "failed")
@@ -183,22 +183,22 @@ class ReplyBubble(_Row):
         remaining = len(self.segments) - 1 - self.spoken_until
         if speaking:
             total = len(self.segments)
-            self.foot_label.setText(f"正在说 · 第 {self.current + 1}/{total} 句" if total > 1 else "正在说")
+            self.foot_label.setText(f"朗读中 · 第 {self.current + 1}/{total} 句" if total > 1 else "朗读中")
             set_label_color(self.foot_label, STATE["speaking"]["fg"])
-            self.foot_button.setText("停下")
-            self.foot_button.setToolTip("让她停下（Esc）")
+            self.foot_button.setText("停止")
+            self.foot_button.setToolTip("停止朗读（Esc）")
         elif mode == "interrupted":
-            self.foot_label.setText(f"已停下 · 还有 {remaining} 句没读" if remaining > 0 else "已停下")
+            self.foot_label.setText(f"已停止 · 剩余 {remaining} 句未读" if remaining > 0 else "已停止")
             set_label_color(self.foot_label, "ink3")
-            self.foot_button.setText("接着读")
-            self.foot_button.setToolTip("从没读的那句接着读")
+            self.foot_button.setText("继续朗读")
+            self.foot_button.setToolTip("从暂停处继续朗读")
         elif mode == "speech_failed":
-            self.foot_label.setText("语音没生成出来，文字都在这里")
+            self.foot_label.setText("语音生成失败，已保留文字内容")
             set_label_color(self.foot_label, theme.ERROR_FG)
             self.foot_button.setText("重新朗读")
-            self.foot_button.setToolTip("重新生成这条的语音")
+            self.foot_button.setToolTip("重新生成此条语音")
         elif mode == "stopped":
-            self.foot_label.setText("已停下")
+            self.foot_label.setText("已停止")
             set_label_color(self.foot_label, "ink3")
         self.foot_button.setVisible(speaking or mode == "speech_failed" or (mode == "interrupted" and remaining > 0))
         self.footer.setVisible(mode in ("speaking", "interrupted", "speech_failed", "stopped"))
@@ -228,7 +228,7 @@ class ReactionBubble(_Row):
         self.inner.setContentsMargins(12, 7, 12, 7)
         self.body.setFont(theme.font("body", voice=True))
         self.body.setText(_para(_esc(text), voice=True))
-        self.body.setAccessibleName("一起" + ("看" if kind == "movie" else "听") + "时说：" + text)
+        self.body.setAccessibleName("一起" + ("看" if kind == "movie" else "听") + "时回应：" + text)
         stamp = time.strftime("%H:%M", time.localtime(at)) if at else ""
         self.meta = label(("一起看" if kind == "movie" else "一起听") + (f" · {stamp}" if stamp else ""),
                           "caption", "ink3")
@@ -243,8 +243,9 @@ class ReactionBubble(_Row):
 
 
 class ThinkingBubble(QWidget):
-    def __init__(self):
+    def __init__(self, name=""):
         super().__init__()
+        self.name = name
         row = QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
         frame = _bubble_frame(True)
@@ -253,15 +254,15 @@ class ThinkingBubble(QWidget):
         h.setSpacing(6)
         self.dots = Dots()
         h.addWidget(self.dots)
-        self.text = label("在想", "caption", STATE["thinking"]["fg"])
+        self.text = label(f"{name}正在思考", "caption", STATE["thinking"]["fg"])
         h.addWidget(self.text)
         row.addWidget(frame)
         row.addStretch(1)
-        self.setAccessibleName("正在想")
+        self.setAccessibleName(f"{name}正在思考")
 
     def set_waited(self, seconds):
-        self.text.setText("在想" + (f" · 已等 {seconds} 秒" if seconds * 1000 >= theme.MOTION.thinking_hint_after
-                                   else ""))
+        waited = f" · 已等待 {seconds} 秒" if seconds * 1000 >= theme.MOTION.thinking_hint_after else ""
+        self.text.setText(f"{self.name}正在思考{waited}")
 
 
 class ChatView(QScrollArea):
@@ -277,7 +278,7 @@ class ChatView(QScrollArea):
         self.lay = QVBoxLayout(self.body)
         self.lay.setContentsMargins(14, 12, 14, 12)
         self.lay.setSpacing(10)
-        self.more = button("加载更早的", "ghost")
+        self.more = button("加载更早的消息", "ghost")
         self.more.clicked.connect(self.load_earlier)
         self.more.hide()
         self.lay.addWidget(self.more, 0, Qt.AlignHCenter)
@@ -371,7 +372,7 @@ class ChatView(QScrollArea):
                 if text:
                     self._add(ReplyBubble(text))
         if messages:
-            self._add(Divider("以上是之前的对话"))
+            self._add(Divider("以上为历史消息"))
         self.scroll_to_bottom()
 
     def add_user(self, text, turn_id, at=None):
@@ -379,9 +380,9 @@ class ChatView(QScrollArea):
         self._maybe_divider(at)
         return self._add(UserBubble(text, turn_id, at))
 
-    def show_thinking(self):
+    def show_thinking(self, name=""):
         if self.thinking is None:
-            self.thinking = ThinkingBubble()
+            self.thinking = ThinkingBubble(name)
             self._add(self.thinking)
         return self.thinking
 
