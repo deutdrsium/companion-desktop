@@ -39,14 +39,15 @@ class Prefs(QObject):
                 "subtitle_style": "plate", "subtitle_size": 100, "subtitle_hold_ms": 1800,
                 "subtitle_nameplate": True, "consent_periodic": False, "consent_autonomous": False,
                 "tray_hint_shown": False, "together_enabled": True, "together_source": "local_player",
-                "together_frame_glance": False}
+                "together_frame_glance": False, "study_together_enabled": False}
 
     def __init__(self, org="CompanionDesktop", app="Panel"):
         super().__init__()
         self.store = QSettings(org, app)
 
-    def get(self, key):
-        default = self.DEFAULTS[key]
+    def get(self, key, default=None):
+        if default is None:
+            default = self.DEFAULTS[key]
         return self.store.value(key, default, type=type(default))
 
     def set(self, key, value):
@@ -397,10 +398,11 @@ class SettingsWindow(QWidget):
     copy_subtitle_url = pyqtSignal()
 
     def __init__(self, character, prefs, state, subtitle_url="", rhythm_service=None, voice_service=None,
-                 version="0.2"):
+                 version="0.2", *, study_enabled=None):
         super().__init__()
         self.character, self.prefs, self.state = character, prefs, state
         self.voice_service = voice_service
+        self.study_enabled = study_enabled
         self.setObjectName("SettingsWindow")
         self.setAttribute(Qt.WA_StyledBackground, True)
         self.setWindowTitle("设置")
@@ -460,8 +462,8 @@ class SettingsWindow(QWidget):
         self.show_page(0)
 
     # ------------------------------------------------------------ pages
-    def _toggle(self, key, name):
-        t = Toggle(self.prefs.get(key), name=name)
+    def _toggle(self, key, name, *, default=None):
+        t = Toggle(self.prefs.get(key, default), name=name)
         t.toggled.connect(lambda on: self.prefs.set(key, on))
         return t
 
@@ -591,7 +593,15 @@ class SettingsWindow(QWidget):
                      "正在播放的软件：跟着 Windows 报告的播放器，只读状态，不替它控制播放。"),
                 _row(GLANCE_LABEL, self.glance_toggle, GLANCE_PRIVACY),
                 self.glance_note, self.together_note, hline(),
-                label("会发送什么", "body", bold=True), self.glance_privacy]
+                label("会发送什么", "body", bold=True), self.glance_privacy, hline(), self._study()]
+
+    def _study(self):
+        name = "一起学习（安静陪伴）"
+        self.study_toggle = self._toggle("study_together_enabled", name, default=self.study_enabled)
+        self.study_toggle.setEnabled(self.study_enabled is not None)
+        detail = ("每次手动开始。可选的学习目标会发送给服务端，仅用于本次会话。关闭声音时只显示学习状态。"
+                  if self.study_enabled is not None else "需要新版桌面会话。")
+        return _row(name, self.study_toggle, detail)
 
     def _update_glance_privacy(self):
         self.glance_privacy.setText(together_privacy(self.glance_toggle.isEnabled() and self.glance_toggle.isChecked()))

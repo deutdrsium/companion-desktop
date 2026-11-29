@@ -29,6 +29,7 @@ RETRY_ERRORS = {"connection_lost", "stale_media", "stale_revision", "invalid_res
 
 
 class SharedMedia(QObject):
+    started = pyqtSignal()
     state_changed = pyqtSignal(object)
     reaction = pyqtSignal(object)
     reaction_cancelled = pyqtSignal(str)
@@ -174,6 +175,7 @@ class SharedMedia(QObject):
                 self.stop()
                 self.error.emit("system_media_unavailable")
                 return False
+        self.started.emit()
         self._timer.start()
         self._tick()
         self._update_frame_sampling()

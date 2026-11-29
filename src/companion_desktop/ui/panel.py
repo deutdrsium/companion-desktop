@@ -2,14 +2,14 @@
 
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QGuiApplication
-from PyQt5.QtWidgets import QHBoxLayout, QMenu, QVBoxLayout, QWidget
+from PyQt5.QtWidgets import QAction, QHBoxLayout, QMenu, QVBoxLayout, QWidget
 
 from .chat_view import ChatView
 from .composer import Composer
 from .observe import ObservePopover
 from .paint import Dot, IconButton, StateAvatar
 from .theme import STATE
-from .widgets import Banner, Toast, hline, label, set_label_color
+from .widgets import Banner, Toast, button, hline, label, set_label_color
 
 try:
     from PyQt5.QtGui import QAccessible, QAccessibleEvent
@@ -106,6 +106,18 @@ class Panel(QWidget):
         self.media_slot.setContentsMargins(14, 10, 14, 0)
         self.media_wrap.hide()
         v.addWidget(self.media_wrap)
+        self.study_action = QAction("一起学习（安静陪伴）", self)
+        self.study_action.setVisible(False)
+        self.study_bar = QWidget()
+        study_row = QHBoxLayout(self.study_bar)
+        study_row.setContentsMargins(14, 8, 14, 0)
+        self.study_status = label("", "caption", "ink2", wrap=True)
+        self.study_status.setTextFormat(Qt.PlainText)
+        self.study_end = button("结束学习", "ghost")
+        study_row.addWidget(self.study_status, 1)
+        study_row.addWidget(self.study_end)
+        self.study_bar.hide()
+        v.addWidget(self.study_bar)
         self.chat = ChatView()
         v.addWidget(self.chat, 1)
         self.composer = Composer(character.name)
@@ -204,6 +216,7 @@ class Panel(QWidget):
         m.addAction("复制 VTS 字幕地址", self.copy_subtitle_url.emit)
         m.addAction("声音…", lambda: self.open_settings.emit(1))
         m.addAction("一起听 / 一起看…", lambda: self.header.together.click())
+        m.addAction(self.study_action)
         m.addAction("关于", lambda: self.open_settings.emit(6))
         m.addSeparator()
         m.addAction("退出", self.quit.emit)
