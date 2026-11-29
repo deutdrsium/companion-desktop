@@ -199,10 +199,11 @@ class _GuardedHTTPSHandler(HTTPSHandler):
 class HttpTransport:
     """POST to the authenticated plugin route without making exit wait for socket I/O."""
 
-    def __init__(self, endpoint, credential, *, timeout=5):
+    def __init__(self, endpoint, credential, *, timeout=5, wrapped=True):
         self.endpoint = endpoint
         self._credential = credential
         self.timeout = timeout
+        self._wrapped = wrapped
         self._opener = build_opener(_NoRedirect())
 
     def _call(self, data, before_send=None):
@@ -226,6 +227,8 @@ class HttpTransport:
             raise ConnectionError("connection_lost") from exc
         if not isinstance(result, dict):
             raise ProtocolError("invalid_response")
+        if not self._wrapped:
+            return result
         if result.get("status") != "ok":
             raise ProtocolError(result.get("reason") or "unsupported_protocol")
         return result.get("data")
@@ -285,13 +288,17 @@ class DesktopSession(_SessionEvents):
     def device_capabilities(self):
         return deepcopy(self._local_caps)
 
+    def bound_session(self):
+        if self._connection["state"] == "connected" and not self._closing and not self._reconfigure:
+            return self.session
+        return None
+
     def granted_session(self, permission):
-        if (permission in self._grant and self._connection["state"] == "connected"
-                and not self._closing and not self._reconfigure):
+        if permission in self._grant:
             if permission == "game" and (self._game_granted_at is None
                                          or self._clock() - self._game_granted_at >= _GAME_GRANT_SECONDS):
                 return None
-            return self.session
+            return self.bound_session()
         return None
 
     def capabilities_published(self, revision):

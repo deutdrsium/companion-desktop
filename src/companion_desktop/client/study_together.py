@@ -1,0 +1,213 @@
+"""Short-lived, manually started study sessions."""
+
+import asyncio
+from dataclasses import dataclass, field
+from threading import Event
+from time import monotonic
+from unicodedata import category
+from uuid import uuid4
+
+from PyQt5.QtCore import QObject, pyqtSignal
+
+from ..contracts.wire import ProtocolError
+
+
+REQUEST_TIMEOUT = 5
+END_TIMEOUT = 0.6
+STATUS_INTERVAL = 15
+COMPANION_MODES = {"reading", "available", "busy", "unavailable"}
+
+
+@dataclass(repr=False, eq=False)
+class StudySession:
+    study_session_id: str
+    revision: int
+    binding: dict
+    goal: str
+    started_at: float
+    speak_granted: bool
+    cancelled: Event = field(default_factory=Event)
+    greeting_allowed: bool = True
+
+    @property
+    def device_generation(self):
+        return self.binding["generation"]
+
+    def payload(self, revision):
+        return {"device_id": self.binding["device_id"], "session_id": self.binding["desktop_session_id"],
+                "generation": self.device_generation, "study_session_id": self.study_session_id,
+                "revision": revision}
+
+
+class StudyTogether(QObject):
+    changed = pyqtSignal()
+    notice = pyqtSignal(str)
+    greeting = pyqtSignal(object, str)
+    greeting_cancelled = pyqtSignal()
+
+    def __init__(self, loop, request, bound_session, can_speak, occupied, enabled=False, parent=None,
+                 *, clock=monotonic):
+        super().__init__(parent)
+        self.loop, self._request, self._bound_session = loop, request, bound_session
+        self._can_speak, self._occupied, self.clock = can_speak, occupied, clock
+        self.enabled = enabled
+        self.state = "idle"
+        self.revision = 0
+        self.session = None
+        self._companion_state = None
+        self._task = None
+        self._retiring = set()
+
+    @property
+    def companion_state(self):
+        return self._companion_state.copy() if self._companion_state is not None else None
+
+    def set_enabled(self, enabled):
+        if self.enabled == enabled:
+            return
+        self.enabled = enabled
+        if not enabled:
+            self.end()
+        self.changed.emit()
+
+    def can_start(self):
+        if not self.enabled or self.session is not None or self.loop.is_closed():
+            return False
+        reason = self._occupied()
+        if reason == "yield_media":
+            self.notice.emit("请先结束一起听或一起看，再开始一起学习。")
+        elif reason == "yield_game":
+            self.notice.emit("请先结束游戏桥接，再开始一起学习。")
+        elif self._bound_session() is None:
+            self.notice.emit("桌面连接恢复后，就可以开始一起学习。")
+        else:
+            return True
+        return False
+
+    def start(self, goal="", *, quiet=False):
+        if not self.can_start():
+            return False
+        if not isinstance(goal, str) or any(category(char) in {"Cc", "Cs"} for char in goal):
+            self.notice.emit("学习目标不能包含控制字符。")
+            return False
+        goal = goal.strip()
+        if len(goal) > 80:
+            self.notice.emit("学习目标最多 80 个字符。")
+            return False
+        self.revision += 1
+        speak_granted = self._can_speak()
+        session = self.session = StudySession(uuid4().hex, self.revision, dict(self._bound_session()),
+                                              goal, self.clock(), speak_granted,
+                                              greeting_allowed=speak_granted and not quiet)
+        self.state = "starting"
+        self._task = self.loop.create_task(self._run(session))
+        self.changed.emit()
+        return True
+
+    def _current(self, session):
+        return (self.enabled and self.session is session and self.revision == session.revision
+                and self._bound_session() == session.binding
+                and (not session.speak_granted or self._can_speak()) and self._occupied() is None)
+
+    def allow_greeting(self, session):
+        return (self.state == "active" and self._current(session) and session.greeting_allowed
+                and session.speak_granted and self._can_speak())
+
+    def suppress_greeting(self):
+        if self.session is not None and self.session.greeting_allowed:
+            self.session.greeting_allowed = False
+            self.greeting_cancelled.emit()
+
+    def session_changed(self):
+        if self.session is None:
+            return
+        if not self._current(self.session):
+            self.end(self._occupied() or "disconnect")
+        elif self._can_speak():
+            self.session.speak_granted = True
+
+    def end(self, reason="user_end"):
+        self._retire("yielded" if reason in {"yield_media", "yield_game"} else "idle", reason)
+
+    def _retire(self, state, reason=None):
+        session = self.session
+        if session is None:
+            if self.state != state:
+                self.state = state
+                self.changed.emit()
+            return
+        self.revision += 1
+        self.session, self._companion_state, self.state = None, None, state
+        session.cancelled.set()
+        session.goal = ""
+        task, self._task = self._task, None
+        if task is not asyncio.current_task(loop=self.loop):
+            task.cancel()
+        if reason is not None:
+            request = self._request("end", {**session.payload(self.revision), "reason": reason})
+            cleanup = self.loop.create_task(self._end_remote(request))
+            self._retiring.add(cleanup)
+            cleanup.add_done_callback(self._retiring.discard)
+        self.greeting_cancelled.emit()
+        self.changed.emit()
+
+    async def close(self):
+        self.end("shutdown")
+        if self._retiring:
+            _, pending = await asyncio.wait(self._retiring, timeout=END_TIMEOUT)
+            for task in pending:
+                task.cancel()
+
+    async def _end_remote(self, request):
+        try:
+            await asyncio.wait_for(request, END_TIMEOUT)
+        except (ProtocolError, ConnectionError, TimeoutError, asyncio.TimeoutError):
+            pass
+
+    async def _run(self, session):
+        operation = "start"
+        try:
+            while self._current(session):
+                payload = session.payload(session.revision)
+                if operation == "start":
+                    payload["goal"] = session.goal
+                response = await asyncio.wait_for(
+                    self._request(operation, payload, before_send=lambda _: not session.cancelled.is_set()),
+                    REQUEST_TIMEOUT)
+                if not self._current(session):
+                    self.session_changed()
+                    return
+                status, companion = self._parse_state(response, session, operation)
+                if status != "active":
+                    self._retire("yielded" if status == "yielded" else "idle")
+                    return
+                self.state, self._companion_state = status, companion
+                self.changed.emit()
+                if operation == "start":
+                    greeting = response.get("greeting")
+                    if (self.allow_greeting(session) and isinstance(greeting, dict)
+                            and greeting.get("speak") is True and isinstance(greeting.get("text"), str)
+                            and greeting["text"].strip()):
+                        self.greeting.emit(session, greeting["text"].strip())
+                    operation = "status"
+                await asyncio.sleep(STATUS_INTERVAL)
+            self.session_changed()
+        except (ProtocolError, ConnectionError, TimeoutError, asyncio.TimeoutError):
+            if self.session is session:
+                self.end("disconnect")
+                self.notice.emit("一起学习连接已结束，可以手动重新开始。")
+
+    @staticmethod
+    def _parse_state(response, session, operation):
+        if not isinstance(response, dict):
+            raise ProtocolError("invalid_response")
+        status = response.get("status")
+        companion = response.get("companion_state")
+        statuses = ("active",) if operation == "start" else ("active", "yielded", "ended")
+        if (response.get("ok") is not True or response.get("study_session_id") != session.study_session_id
+                or type(response.get("revision")) is not int or response["revision"] != session.revision
+                or status not in statuses or not isinstance(companion, dict)
+                or not isinstance(companion.get("mode"), str) or companion["mode"] not in COMPANION_MODES
+                or not isinstance(companion.get("label"), str)):
+            raise ProtocolError("invalid_response")
+        return status, {"mode": companion["mode"], "label": companion["label"]}

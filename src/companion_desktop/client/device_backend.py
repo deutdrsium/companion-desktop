@@ -18,6 +18,7 @@ from ..contracts.wire import ProtocolError
 from ..session.client import DesktopSession, HttpTransport
 from .connection import frame_glance_allowed
 from .legacy_backend import LegacyBackend
+from .study_together import END_TIMEOUT, REQUEST_TIMEOUT, StudyTogether
 
 log = logging.getLogger(__name__)
 SCREEN_END_GRACE_SECONDS = 1.25
@@ -108,7 +109,31 @@ class DeviceBackend(LegacyBackend):
             self.shared_media.glance_transport_allowed = lambda: frame_glance_allowed(self.base + self.api)
             if self.avatar is not None:
                 self.shared_media.tier.connect(self._media_pose)
+        self.study_together = StudyTogether(
+            self.loop, self._study_request, self.session.bound_session,
+            lambda: self.session.granted_session("speak") is not None, self._study_occupied,
+            cfg.get("study_together_enabled") is True, self)
+        if self.shared_media is not None:
+            self.shared_media.started.connect(self.study_together.session_changed)
         self.session.subscribe(self._event)
+
+    def _study_occupied(self):
+        if self.shared_media is not None and self.shared_media.active:
+            return "yield_media"
+        if self.stardew is not None and self.stardew.status["state"] in {"connecting", "active"}:
+            return "yield_game"
+        return None
+
+    def _study_request(self, operation, payload, *, before_send=None):
+        endpoint = self.base + self.api + "/study/" + operation
+        timeout = END_TIMEOUT if operation == "end" else REQUEST_TIMEOUT
+        data = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        return HttpTransport(endpoint, self.key, timeout=timeout, wrapped=False).request(data, before_send=before_send)
+
+    def set_base(self, base):
+        if base.rstrip("/") != self.base:
+            self.study_together.end("disconnect")
+        super().set_base(base)
 
     async def _transport(self, operation, payload):
         endpoint = self.base + self.api + "/session"
@@ -202,6 +227,7 @@ class DeviceBackend(LegacyBackend):
                 self.session.reconnect()
 
         if not self.closed:
+            self.study_together.end("disconnect")
             self.loop.call_soon(reconnect)
 
     def stardew_status(self):
@@ -213,8 +239,12 @@ class DeviceBackend(LegacyBackend):
     def start_stardew(self):
         if self.closed or self.stardew is None or self.session.game_state_session() is None:
             return False
-        self.loop.call_soon(self.stardew.open, self.session)
+        self.loop.call_soon(self._open_stardew)
         return True
+
+    def _open_stardew(self):
+        if not self.closed and self.stardew.open(self.session):
+            self.study_together.session_changed()
 
     def stop_stardew(self):
         if not self.closed and self.stardew is not None:
@@ -247,6 +277,8 @@ class DeviceBackend(LegacyBackend):
         kind = event["type"]
         if self.shared_media is not None and kind in {"connection", "capabilities"}:
             self.shared_media.session_changed()
+        if kind in {"connection", "capabilities"}:
+            self.study_together.session_changed()
         if kind == "connection":
             if self.avatar is not None:
                 self._update_avatar_output()
@@ -330,6 +362,7 @@ class DeviceBackend(LegacyBackend):
         self._stop_workers()
         self.timer.stop()
         self.cursor_timer.stop()
+        self.study_together.end("shutdown")
         self.session.request_close()
         deadline = monotonic() + SCREEN_END_GRACE_SECONDS
         worker = Thread(target=self._end_screen, args=(generation,), daemon=True, name="screen-end",
@@ -349,6 +382,9 @@ class DeviceBackend(LegacyBackend):
                 finally:
                     await asyncio.gather(*self.tasks, return_exceptions=True)
 
-            self.loop.run_until_complete(finish())
+            async def shutdown():
+                await asyncio.gather(finish(), self.study_together.close())
+
+            self.loop.run_until_complete(shutdown())
             self.loop.close()
         worker.join(timeout=max(0, deadline - monotonic()))
