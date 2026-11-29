@@ -43,6 +43,7 @@ class StudyHost:
         self.cancelled_start = False
         self.cancelled_end = False
         self.active_binding = None
+        self.activate_on_reply = False
 
     async def __call__(self, operation, payload, *, before_send=None):
         if before_send is not None and not before_send(True):
@@ -62,12 +63,16 @@ class StudyHost:
         if operation == "start":
             if self.active_binding is not None:
                 raise ProtocolError("study_active")
-            self.active_binding = {key: value for key, value in payload.items() if key != "goal"}
+            binding = {key: value for key, value in payload.items() if key != "goal"}
+            if not self.activate_on_reply:
+                self.active_binding = binding
             try:
                 await self.release_start.wait()
             except asyncio.CancelledError:
                 self.cancelled_start = True
-                await self.release_start.wait()
+                raise
+            if self.activate_on_reply:
+                self.active_binding = binding
         elif self.status != "active":
             self.active_binding = None
         return {**response, "revision": payload["revision"], "status": self.status,
@@ -84,6 +89,13 @@ class Rig:
         self.backend.loop.run_until_complete(asyncio.sleep(delay))
         for _ in range(8):
             self.backend._pump()
+
+    def wait_for(self, condition):
+        async def until():
+            while not condition():
+                await asyncio.sleep(0.005)
+
+        self.backend.loop.run_until_complete(asyncio.wait_for(until(), timeout=2))
 
     def enable(self):
         self.controller.prefs.set("study_together_enabled", True)
@@ -113,7 +125,7 @@ def rig(qapp, prefs, tmp_path, monkeypatch):
     cfg = {**DEFAULTS, "server": {**DEFAULTS["server"], "api_path": "/desktop"},
            "shared_media_enabled": True, "stardew": {**DEFAULTS["stardew"], "enabled": True}}
     backend = DeviceBackend("http://127.0.0.1", "synthetic", cfg, tmp_path)
-    monkeypatch.setattr(backend.study_together, "_request", host)
+    monkeypatch.setattr(backend.study_together, "_new_request", lambda: host)
     speech = []
 
     def enqueue(segments, start=0):
@@ -276,17 +288,51 @@ def test_late_start_cannot_play_after_invalidation(rig, retire):
         rig.backend.reconnect_session()
     assert rig.study.session is None
     rig.settle()
-    assert rig.host.cancelled_start
+    assert not rig.host.cancelled_start
+    assert [operation for operation, _ in rig.host.calls] == ["start", "end"]
     rig.connect(2)
     rig.host.release_start.set()
-    rig.settle()
+    rig.wait_for(lambda: len(rig.host.calls) == 3)
     assert rig.speech == []
     assert rig.study.state == "idle"
-    assert [operation for operation, _ in rig.host.calls] == ["start", "end"]
+    assert [operation for operation, _ in rig.host.calls] == ["start", "end", "end"]
+    assert rig.host.calls[1] == rig.host.calls[2]
     assert rig.host.calls[-1][-1]["reason"] == ("user_end" if retire == "manual" else "disconnect")
     assert rig.study.start()
     rig.settle()
     assert rig.study.session.study_session_id != old
+    assert len(rig.speech) == 1
+
+
+@pytest.mark.parametrize("out_of_order", [True, False])
+def test_late_start_cleanup_preserves_same_lease_restart(rig, out_of_order):
+    rig.enable()
+    rig.host.activate_on_reply = out_of_order
+    first_reply = rig.host.release_start
+    first_reply.clear()
+    assert rig.study.start()
+    rig.wait_for(lambda: len(rig.host.calls) == 1)
+    original = rig.study.session.payload()
+    rig.study.end()
+    rig.wait_for(lambda: len(rig.host.calls) == 2)
+    assert rig.host.active_binding is None
+    assert rig.speech == []
+    if not out_of_order:
+        rig.host.release_start = asyncio.Event()
+        rig.host.release_start.set()
+        assert rig.study.start()
+        rig.wait_for(lambda: rig.study.state == "active")
+    first_reply.set()
+    rig.wait_for(lambda: sum(operation == "end" for operation, _ in rig.host.calls) == 2)
+    ends = [payload for operation, payload in rig.host.calls if operation == "end"]
+    assert ends == [{**original, "reason": "user_end"}] * 2
+    if out_of_order:
+        assert rig.host.active_binding is None and rig.speech == []
+        assert rig.study.start()
+        rig.wait_for(lambda: rig.study.state == "active")
+    assert rig.host.active_binding == rig.study.session.payload()
+    assert rig.study.session.binding == REF
+    assert rig.study.session.study_session_id != original["study_session_id"]
     assert len(rig.speech) == 1
 
 
@@ -432,17 +478,31 @@ def test_ending_study_preserves_held_chat_subtitle(rig, subtitle_server):
     assert subtitle_server.snapshot() == held
 
 
-def test_shutdown_bounds_cleanup_with_unresponsive_endpoint(rig):
+@pytest.mark.parametrize("pending", ["end", "start", "compensation"])
+def test_shutdown_bounds_cleanup_with_unresponsive_endpoint(rig, pending):
     rig.enable()
-    rig.host.release_end.clear()
+    if pending != "end":
+        rig.host.release_start.clear()
     assert rig.study.start(GOAL)
-    rig.settle()
+    rig.wait_for(lambda: len(rig.host.calls) == 1)
+    if pending == "compensation":
+        rig.study.end()
+        rig.wait_for(lambda: len(rig.host.calls) == 2)
+        rig.host.release_start.set()
+        rig.host.release_end.clear()
+        rig.wait_for(lambda: len(rig.host.calls) == 3)
+    elif pending == "end":
+        rig.wait_for(lambda: rig.study.state == "active")
+        rig.host.release_end.clear()
     started = monotonic()
     rig.backend.close(0)
     assert monotonic() - started < 2
     assert rig.study.session is None and rig.backend.loop.is_closed()
-    assert rig.host.calls[-1][-1]["reason"] == "shutdown"
-    assert rig.host.cancelled_end
+    if pending == "start":
+        assert rig.host.cancelled_start
+    else:
+        assert rig.host.cancelled_end
+    assert rig.host.calls[-1][-1]["reason"] == ("user_end" if pending == "compensation" else "shutdown")
 
 
 def test_study_transport_uses_bearer_and_direct_json(rig, monkeypatch):
@@ -456,8 +516,9 @@ def test_study_transport_uses_bearer_and_direct_json(rig, monkeypatch):
     monkeypatch.setattr(client, "build_opener", lambda *args: Opener())
     payload = {"device_id": "device", "session_id": "session", "generation": 1,
                "study_session_id": "0" * 32, "revision": 2, "reason": "user_end"}
-    result = rig.backend.loop.run_until_complete(
-        DeviceBackend._study_request(rig.backend, "end", payload))
+    request_for_lease = rig.backend._study_request()
+    rig.backend.set_base("http://127.0.0.1:2")
+    result = rig.backend.loop.run_until_complete(request_for_lease("end", payload))
     assert result == {"ok": True, "status": "ended"}
     request, timeout = requests[0]
     assert request.full_url == "http://127.0.0.1/desktop/study/end" and request.get_method() == "POST"
@@ -481,13 +542,13 @@ def test_structured_study_rejection_keeps_device_connected(rig, monkeypatch, sta
             raise HTTPError(request.full_url, status, "Rejected", None, body)
 
     monkeypatch.setattr(client, "build_opener", lambda *args: Opener())
-    monkeypatch.setattr(rig.study, "_request", rig.backend._study_request)
+    monkeypatch.setattr(rig.study, "_new_request", rig.backend._study_request)
     rig.study.notice.connect(notices.append)
     rig.backend.connection.connect(connections.append)
     rig.enable()
     binding = rig.backend.session.bound_session()
     assert rig.study.start()
-    rig.settle(0.05)
+    rig.wait_for(lambda: bool(notices))
     assert requests == ["http://127.0.0.1/desktop/study/start"]
     assert notices == [notice]
     assert rig.study.state == "idle" and rig.study.session is None

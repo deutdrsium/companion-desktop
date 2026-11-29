@@ -124,11 +124,16 @@ class DeviceBackend(LegacyBackend):
             return "yield_game"
         return None
 
-    def _study_request(self, operation, payload, *, before_send=None):
-        endpoint = self.base + self.api + "/study/" + operation
-        timeout = END_TIMEOUT if operation == "end" else REQUEST_TIMEOUT
-        data = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
-        return HttpTransport(endpoint, self.key, timeout=timeout, wrapped=False).request(data, before_send=before_send)
+    def _study_request(self):
+        prefix, key = self.base + self.api + "/study/", self.key
+
+        def request(operation, payload, *, before_send=None):
+            timeout = END_TIMEOUT if operation == "end" else REQUEST_TIMEOUT
+            data = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            return HttpTransport(prefix + operation, key, timeout=timeout, wrapped=False).request(
+                data, before_send=before_send)
+
+        return request
 
     def set_base(self, base):
         if base.rstrip("/") != self.base:

@@ -1,6 +1,7 @@
 """Short-lived, manually started study sessions."""
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from threading import Event
 from time import monotonic
@@ -31,8 +32,10 @@ class StudySession:
     goal: str | None
     started_at: float
     speak_granted: bool
+    request: Callable
     cancelled: Event = field(default_factory=Event)
     greeting_allowed: bool = True
+    end_reason: str | None = None
 
     @property
     def device_generation(self):
@@ -43,6 +46,10 @@ class StudySession:
                 "generation": self.device_generation, "study_session_id": self.study_session_id,
                 "revision": self.revision}
 
+    def matches(self, response):
+        return (isinstance(response, dict) and response.get("study_session_id") == self.study_session_id
+                and type(response.get("revision")) is int and response["revision"] == self.revision)
+
 
 class StudyTogether(QObject):
     changed = pyqtSignal()
@@ -50,10 +57,10 @@ class StudyTogether(QObject):
     greeting = pyqtSignal(object, str)
     greeting_cancelled = pyqtSignal()
 
-    def __init__(self, loop, request, bound_session, can_speak, occupied, enabled=False, parent=None,
+    def __init__(self, loop, new_request, bound_session, can_speak, occupied, enabled=False, parent=None,
                  *, clock=monotonic):
         super().__init__(parent)
-        self.loop, self._request, self._bound_session = loop, request, bound_session
+        self.loop, self._new_request, self._bound_session = loop, new_request, bound_session
         self._can_speak, self._occupied, self.clock = can_speak, occupied, clock
         self.enabled = enabled
         self.state = "idle"
@@ -62,6 +69,7 @@ class StudyTogether(QObject):
         self._companion_state = None
         self._task = None
         self._retiring = set()
+        self._retired_starts = set()
 
     @property
     def companion_state(self):
@@ -103,7 +111,7 @@ class StudyTogether(QObject):
         self.revision += 1
         speak_granted = self._can_speak()
         session = self.session = StudySession(uuid4().hex, self.revision, dict(self._bound_session()),
-                                              goal, self.clock(), speak_granted,
+                                              goal, self.clock(), speak_granted, self._new_request(),
                                               greeting_allowed=speak_granted and not quiet)
         self.state = "starting"
         self._task = self.loop.create_task(self._run(session))
@@ -143,15 +151,21 @@ class StudyTogether(QObject):
                 self.changed.emit()
             return
         end_payload = {**session.payload(), "reason": reason} if reason is not None else None
+        was_starting = self.state == "starting"
         self.revision += 1
         self.session, self._companion_state, self.state = None, None, state
+        session.end_reason = reason
         session.cancelled.set()
         session.goal = None
         task, self._task = self._task, None
         if task is not asyncio.current_task(loop=self.loop):
-            task.cancel()
+            if was_starting:
+                self._retired_starts.add(task)
+                task.add_done_callback(self._retired_starts.discard)
+            else:
+                task.cancel()
         if end_payload is not None:
-            request = self._request("end", end_payload)
+            request = session.request("end", end_payload)
             cleanup = self.loop.create_task(self._end_remote(request))
             self._retiring.add(cleanup)
             cleanup.add_done_callback(self._retiring.discard)
@@ -160,8 +174,9 @@ class StudyTogether(QObject):
 
     async def close(self):
         self.end("shutdown")
-        if self._retiring:
-            _, pending = await asyncio.wait(self._retiring, timeout=END_TIMEOUT)
+        pending = self._retiring | self._retired_starts
+        if pending:
+            _, pending = await asyncio.wait(pending, timeout=END_TIMEOUT)
             for task in pending:
                 task.cancel()
 
@@ -181,10 +196,15 @@ class StudyTogether(QObject):
                 if operation == "start":
                     payload["goal"] = session.goal
                 response = await asyncio.wait_for(
-                    self._request(operation, payload, before_send=lambda _: not session.cancelled.is_set()),
+                    session.request(operation, payload, before_send=lambda _: not session.cancelled.is_set()),
                     REQUEST_TIMEOUT)
                 if not self._current(session):
-                    self.session_changed()
+                    if (operation == "start" and session.end_reason is not None
+                            and session.matches(response) and response.get("ok") is True):
+                        await self._end_remote(
+                            session.request("end", {**session.payload(), "reason": session.end_reason}))
+                    elif self.session is session:
+                        self.session_changed()
                     return
                 status, companion = self._parse_state(response, session, operation)
                 if status != "active":
@@ -200,7 +220,8 @@ class StudyTogether(QObject):
                         self.greeting.emit(session, greeting["text"].strip())
                     operation = "status"
                 await asyncio.sleep(STATUS_INTERVAL)
-            self.session_changed()
+            if self.session is session:
+                self.session_changed()
         except (ProtocolError, ConnectionError, TimeoutError, asyncio.TimeoutError) as exc:
             if self.session is session:
                 message = STUDY_NOTICES.get(str(exc)) if isinstance(exc, ProtocolError) else None
@@ -213,14 +234,12 @@ class StudyTogether(QObject):
 
     @staticmethod
     def _parse_state(response, session, operation):
-        if not isinstance(response, dict):
+        if not session.matches(response) or response.get("ok") is not True:
             raise ProtocolError("invalid_response")
         status = response.get("status")
         companion = response.get("companion_state")
         statuses = ("active",) if operation == "start" else ("active", "yielded", "ended")
-        if (response.get("ok") is not True or response.get("study_session_id") != session.study_session_id
-                or type(response.get("revision")) is not int or response["revision"] != session.revision
-                or status not in statuses or not isinstance(companion, dict)
+        if (status not in statuses or not isinstance(companion, dict)
                 or not isinstance(companion.get("mode"), str) or companion["mode"] not in COMPANION_MODES
                 or not isinstance(companion.get("label"), str)):
             raise ProtocolError("invalid_response")
