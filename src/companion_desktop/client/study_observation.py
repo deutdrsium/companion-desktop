@@ -46,14 +46,20 @@ APP_CATEGORIES = {
     "acrord32": "reading", "acrobat": "reading", "sumatrapdf": "reading", "kindle": "reading",
     "winword": "writing", "notepad": "writing", "notepad++": "writing", "obsidian": "writing",
 }
-SECRET_VALUE = (
-    r"""(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|“[^”]*(?:”|$)|‘[^’]*(?:’|$)|[^\s;,"'|<>]+)"""
+REDACTED_WINDOW = {"app_name": "", "window_title": "", "category": "redacted", "redacted": True}
+QUOTE_PAIRS = ('""', "''", "「」", "『』", "“”", "‘’", "《》", "〈〉", "«»", "‹›", "【】", "<>")
+QUOTE_START = re.escape("".join(opener for opener, _ in QUOTE_PAIRS))
+QUOTE_END = re.escape("".join(closer for _, closer in QUOTE_PAIRS))
+QUOTED_VALUE = "|".join(
+    rf"{opener}(?:\\.|[^{closer}\\])*(?:{closer}|\\?$)"
+    for opener, closer in (tuple(map(re.escape, pair)) for pair in QUOTE_PAIRS)
 )
-CREDENTIAL_SEPARATOR = r"""["'”’]?(?:\s*[:=]\s*|\s+)"""
+SECRET_VALUE = rf"(?:{QUOTED_VALUE}|[^\s;,|{QUOTE_START}{QUOTE_END}]+)"
+CREDENTIAL_SEPARATOR = rf"[{QUOTE_END}]?(?:\s*[:=]\s*|\s+)"
 COOKIE_PAIR = rf"[\w.-]+=\s*{SECRET_VALUE}"
 CREDENTIALS = re.compile(
     rf"""(?ix)
-    (?<![a-z0-9])["'“‘]?
+    (?<![a-z0-9])[{QUOTE_START}]?
     (?:(?:set-)?cookie{CREDENTIAL_SEPARATOR}(?:{COOKIE_PAIR}(?:\s*;\s*{COOKIE_PAIR})*|{SECRET_VALUE})
       |(?:(?:access|refresh|id|auth|session|csrf)[_ -]?)?
        (?:token|secret|password|passwd|api[_ -]?key|authorization|auth|bearer|session(?:[_ -]?id)?)
@@ -94,7 +100,7 @@ def summarize_window(app_name, window_title):
     redacted = (app_name.casefold() in BROWSERS
                 or bool(SENSITIVE.search(f"{app_name} {window_title}".casefold())))
     if redacted:
-        return {"app_name": "", "window_title": "", "category": "redacted", "redacted": True}
+        return REDACTED_WINDOW.copy()
     return {"app_name": _mask_private_text(app_name)[:64],
             "window_title": _mask_private_text(window_title)[:120],
             "category": APP_CATEGORIES.get(app_name.casefold(), "other"), "redacted": False}
@@ -122,6 +128,17 @@ def _nudge_text(nudge, nudge_id):
 
 def _short_text(text):
     return isinstance(text, str) and 0 < len(text) <= 120 and bool(text.strip()) and text == _without_controls(text)
+
+
+def _check_observe_error(response):
+    for field in ("error", "reason", "message", "status"):
+        error = response.get(field)
+        if isinstance(error, str):
+            code = re.sub(r"[\s-]+", "_", error.strip().rstrip(".").casefold())
+            if code in OBSERVATION_STOP_REASONS:
+                raise ProtocolError(code)
+    if response.get("status") == "error":
+        raise ProtocolError("unsupported_protocol")
 
 
 def foreground_window():
@@ -181,17 +198,24 @@ class StudyObservation(QObject):
         self.ready = lambda: False
         self.presenting = lambda: False
         self.enabled = False
-        self._session = self._task = None
+        self._session = self._task = self._clear_task = None
         self._next_eligible_at = float("-inf")
-        self._presented = self._rejected = False
+        self._presented = self._rejected = self._may_have_summary = False
         self._reset_samples()
         self.timer = QTimer(self, interval=GUARD_INTERVAL_MS, timerType=Qt.PreciseTimer)
         self.timer.timeout.connect(self.tick)
         study.changed.connect(self.session_changed)
 
     def set_enabled(self, enabled):
-        self.enabled = bool(enabled and self.study.enabled)
+        enabled = bool(enabled and self.study.enabled)
+        session = self._session
+        should_clear = (self.enabled and not enabled and self._may_have_summary
+                        and self._session_available(session))
+        self.enabled = enabled
         self.session_changed()
+        if should_clear and self._clear_task is None:
+            observation = {**REDACTED_WINDOW, "focus_seconds": 0}
+            self._clear_task = self.study.loop.create_task(self._observe(session, observation, clearing=True))
 
     def session_changed(self):
         session = self.study.session if self.study.state == "active" else None
@@ -199,8 +223,11 @@ class StudyObservation(QObject):
             self._session = session
             self._reset_samples()
             self._next_eligible_at = float("-inf")
-            self._rejected = False
+            self._rejected = self._may_have_summary = False
             self.interrupt()
+        if self._clear_task is not None and not self._session_available(session):
+            task, self._clear_task = self._clear_task, None
+            task.cancel()
         if not self._active(session):
             self.timer.stop()
             self._reset_samples()
@@ -216,8 +243,11 @@ class StudyObservation(QObject):
         self._focused = self._locked_notice = False
 
     def _active(self, session):
-        return (self.enabled and session is not None and self.study.is_active(session)
-                and self._authorized() and not self._rejected)
+        return self.enabled and self._session_available(session)
+
+    def _session_available(self, session):
+        return (session is not None and self._session is session and self.study.is_active(session)
+                and not self._rejected and self._authorized() and not self.study.loop.is_closed())
 
     def _ready(self, session):
         return self._active(session) and self.ready() and not self._locked() and self._idle() and self._running()
@@ -275,62 +305,76 @@ class StudyObservation(QObject):
             self.focus_seconds += min(SAMPLE_INTERVAL, now - self._sampled_at)
         self._sampled_at = now
         self._focused = focused
-        if (not idle or observation is None or self._task is not None or now - self._started_at < NUDGE_INTERVAL
-                or now < self._next_eligible_at):
+        if (not idle or observation is None or self._task is not None or self._clear_task is not None
+                or now - self._started_at < NUDGE_INTERVAL or now < self._next_eligible_at):
             return
         observation["focus_seconds"] = int(self.focus_seconds)
         self._task = self.study.loop.create_task(self._observe(session, observation))
 
-    async def _observe(self, session, observation):
+    async def _observe(self, session, observation, *, clearing=False):
         task = asyncio.current_task()
         nudge_id = uuid4().hex
         payload = {"session": dict(session.binding), "study_id": session.study_session_id,
                    "revision": session.revision, "nudge_id": nudge_id, "observation": observation,
                    "request_nudge": not observation["redacted"]}
 
-        def current(_):
-            if self._task is not task:
-                return False
-            return self.allows(session) if payload["request_nudge"] else self._ready(session)
+        def pending():
+            return task is (self._clear_task if clearing else self._task)
 
+        def current(writing_body):
+            if not pending():
+                return False
+            if clearing:
+                return self._session_available(session)
+            if not payload["request_nudge"]:
+                return self._ready(session)
+            if not self.allows(session):
+                return False
+            if writing_body:
+                self._may_have_summary = True
+            return True
+
+        rejected = False
         try:
-            if not current(True):
+            if not current(False):
                 return
-            self._next_eligible_at = self.study.clock() + NUDGE_INTERVAL
+            if not clearing:
+                self._next_eligible_at = self.study.clock() + NUDGE_INTERVAL
             response = await asyncio.wait_for(
                 session.request("observe", payload, before_send=current), REQUEST_TIMEOUT)
-            if self._task is not task or not self._active(session) or not isinstance(response, dict):
+            if not pending() or not self._session_available(session) or not isinstance(response, dict):
                 return
             if response.get("ok") is not True:
-                for field in ("error", "reason", "message", "status"):
-                    error = response.get(field)
-                    if isinstance(error, str):
-                        code = re.sub(r"[\s-]+", "_", error.strip().rstrip(".").casefold())
-                        if code in OBSERVATION_STOP_REASONS:
-                            raise ProtocolError(code)
+                _check_observe_error(response)
                 return
             if response.get("study_id") != session.study_session_id or response.get("nudge_id") != nudge_id:
                 return
             reason = response.get("reason")
             if isinstance(reason, str) and reason in OBSERVATION_STOP_REASONS:
                 raise ProtocolError(reason)
+            if observation["redacted"] and reason == "redacted":
+                self._may_have_summary = False
+            if clearing:
+                return
             wait = response.get("next_eligible_in_seconds")
             delay = max(NUDGE_INTERVAL, min(wait, 2**53 - 1)) if uint(wait) else NUDGE_INTERVAL
             self._next_eligible_at = self.study.clock() + delay
             if not payload["request_nudge"] or response.get("action") != "nudge":
                 return
             text = _nudge_text(response.get("nudge"), nudge_id)
-            if text and current(True):
+            if text and current(False):
                 self._task = None
                 self._presented = True
                 self.nudge.emit(session, text)
         except ProtocolError as error:
-            if self._task is task and str(error) in OBSERVATION_STOP_REASONS:
-                self._task = None
-                self._rejected = True
-                self.session_changed()
+            rejected = pending() and str(error) in OBSERVATION_STOP_REASONS
         except (ConnectionError, TimeoutError, asyncio.TimeoutError):
             pass
         finally:
+            if self._clear_task is task:
+                self._clear_task = None
             if self._task is task:
                 self._task = None
+            if rejected:
+                self._rejected = True
+                self.session_changed()

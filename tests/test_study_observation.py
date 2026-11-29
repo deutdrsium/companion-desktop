@@ -24,10 +24,12 @@ NUDGE = "请适时休息。"
 @pytest.fixture
 def observation(rig, monkeypatch):
     state = SimpleNamespace(now=0, locked=False, running=True, idle=True, window=("Code.exe", "Example project"),
-                            reads=0, requests=[], cancelled=0, late=False, mismatch=None,
+                            reads=0, requests=[], cancelled=0, late=False, mismatch=None, clears_cancelled=0,
                             transform=lambda result: result)
     state.release = asyncio.Event()
     state.release.set()
+    state.release_clear = asyncio.Event()
+    state.release_clear.set()
     observe = rig.backend.study_observation
 
     def sample():
@@ -40,10 +42,16 @@ def observation(rig, monkeypatch):
         assert before_send(True)
         state.requests.append(payload)
         try:
-            await state.release.wait()
+            if payload["request_nudge"]:
+                await state.release.wait()
+            else:
+                await state.release_clear.wait()
         except asyncio.CancelledError:
-            state.cancelled += 1
             assert not before_send(True)
+            if not payload["request_nudge"]:
+                state.clears_cancelled += 1
+                raise
+            state.cancelled += 1
             if not state.late:
                 raise
         identifier = payload["nudge_id"]
@@ -159,11 +167,17 @@ def test_summary_filters_secrets_before_truncating():
     "Cookie: first=one; second=two", 'Cookie: session="foo bar"; theme=other',
     '"session":"two words"', 'refresh_token="two words"', r'token="escaped \" phrase"',
     "secret=“two words”", 'https://example.test/?token="foo bar"',
+    "token=「demo token」", "token=『demo token』", "Bearer ‘demo token’",
+    "api_key=《demo token》", "secret=«demo token»", "token=‹demo token›", "auth=【demo token】",
+    "ｔｏｋｅｎ＝＂demo token＂", "token＝＇demo token＇", "token＝＜demo token＞",
+    "token=〈demo token〉", "「token」=『demo token』",
+    "token=「incomplete demo token｜End", "Cookie: first=【demo token】; second=«two words»",
 ])
 def test_summary_masks_entire_sensitive_value(secret):
     result = summarize_window("Code.exe", f"Start {secret} | End")
     assert not result["redacted"]
-    assert result["window_title"] == "Start … | End"
+    expected = "Start …" if "incomplete" in secret else "Start … | End"
+    assert result["window_title"] == expected
 
 
 def test_warmup_cooldown_and_cloud_envelope(rig, observation):
@@ -393,6 +407,55 @@ def test_switch_off_cancels_queued_voice_before_audio_arrives(rig, observation):
     assert observe.focus_seconds == 0 and observe._sampled_at is None and not observe.timer.isActive()
 
 
+def test_switch_off_attempts_single_clear_during_pending_observation(rig, observation):
+    observation.start()
+    observation.release.clear()
+    observation.late = True
+    observation.tick(900)
+    observation.idle = False
+    observation.locked = True
+    observation.running = False
+    reads = observation.reads
+    rig.controller.prefs.set("study_observation_enabled", False)
+    rig.controller.prefs.set("study_observation_enabled", False)
+    assert rig.study.state == "active"
+    observe = rig.backend.study_observation
+    assert not observe.timer.isActive() and observe._task is None and observe.focus_seconds == 0
+    rig.settle()
+    original, cleared = observation.requests
+    assert observation.cancelled == 1
+    assert cleared == {
+        "session": original["session"], "study_id": original["study_id"], "revision": original["revision"],
+        "nudge_id": cleared["nudge_id"], "request_nudge": False,
+        "observation": {"app_name": "", "window_title": "", "category": "redacted",
+                        "focus_seconds": 0, "redacted": True},
+    }
+    assert original["nudge_id"] != cleared["nudge_id"]
+    assert observation.reads == reads and not rig.speech
+
+
+def test_switch_off_does_not_clear_after_authorization_is_lost(rig, observation):
+    observation.start()
+    observation.tick(900)
+    rig.withdraw()
+    rig.controller.prefs.set("study_observation_enabled", False)
+    rig.settle()
+    assert len(observation.requests) == 1
+
+
+def test_shutdown_cancels_pending_clear_without_waiting(rig, observation):
+    observation.start()
+    observation.tick(900)
+    observation.release_clear.clear()
+    rig.controller.prefs.set("study_observation_enabled", False)
+    rig.settle()
+    assert len(observation.requests) == 2
+    started = monotonic()
+    rig.backend.close(0)
+    assert monotonic() - started < 2
+    assert observation.clears_cancelled == 1 and rig.backend.loop.is_closed()
+
+
 def test_lock_stops_sampling_and_clears_held_nudge_subtitle(rig, observation, subtitle_server):
     observation.start()
     observation.tick(900)
@@ -511,7 +574,7 @@ def test_observe_transport_enforces_response_size(rig, observe_http, size, decla
                 task.result()
 
 
-@pytest.mark.parametrize("scenario", ["stale", "disabled", "legacy"])
+@pytest.mark.parametrize("scenario", ["stale", "disabled", "legacy", "astrbot", "astrbot_en"])
 def test_observe_server_stop_signals_erase_state_and_stop_sampling(rig, observation, observe_http, monkeypatch, scenario):
     serve, wait_for = observe_http
     calls = []
@@ -522,6 +585,10 @@ def test_observe_server_stop_signals_erase_state_and_stop_sampling(rig, observat
             return 409, b'{"ok":false,"error":"stale_session"}', True
         if scenario == "legacy":
             return 200, b'{"status":"error","message":"Unsupported operation"}', True
+        if scenario == "astrbot":
+            return 200, '{"status":"error","message":"未找到该路由"}'.encode(), True
+        if scenario == "astrbot_en":
+            return 200, b'{"status":"error","message":"Plugin route not found","data":{}}', True
         result = {"ok": True, "action": "silent", "reason": "disabled", "study_id": payload["study_id"],
                   "nudge_id": payload["nudge_id"], "next_eligible_in_seconds": None, "nudge": None}
         return 200, json.dumps(result).encode(), True
@@ -551,3 +618,36 @@ def test_observe_server_stop_signals_erase_state_and_stop_sampling(rig, observat
         observation.tick(5900)
         wait_for(lambda: not observe.timer.isActive())
         assert len(calls) == 2 and calls[0]["study_id"] != calls[1]["study_id"]
+
+
+def test_observe_http_masks_chinese_quoted_token_and_clears_remote_summary(rig, observation, observe_http, monkeypatch):
+    serve, wait_for = observe_http
+    calls = []
+    cloud = {"summary": None}
+
+    def response(payload):
+        calls.append(payload)
+        summary = payload["observation"]
+        cloud["summary"] = None if summary["redacted"] else summary["window_title"]
+        result = {"ok": True, "action": "silent", "reason": "busy" if cloud["summary"] else "redacted",
+                  "study_id": payload["study_id"], "nudge_id": payload["nudge_id"],
+                  "next_eligible_in_seconds": None, "nudge": None}
+        return 200, json.dumps(result).encode(), True
+
+    with serve(response) as request:
+        def either(operation, payload, **kwargs):
+            transport = request if operation == "observe" else rig.host
+            return transport(operation, payload, **kwargs)
+
+        monkeypatch.setattr(rig.study, "_new_request", lambda: either)
+        observation.window = ("Code.exe", "Example token=「demo token」 | End")
+        observation.start()
+        observation.tick(900)
+        observe = rig.backend.study_observation
+        wait_for(lambda: observe._task is None)
+        assert cloud["summary"] == "Example … | End"
+        rig.controller.prefs.set("study_observation_enabled", False)
+        wait_for(lambda: observe._clear_task is None)
+        assert cloud["summary"] is None
+        assert len(calls) == 2 and not calls[-1]["request_nudge"]
+        assert rig.study.state == "active"
