@@ -17,8 +17,6 @@ from uuid import uuid4
 
 from PyQt5.QtCore import QObject, Qt, QUrl, pyqtSignal, pyqtSlot
 
-from .frame_glance import FrameSample, FrameTap
-
 
 _LOCATION = re.compile(
     r"(?:^|[\s(])(?:/|~[/\\]|\.{1,2}[/\\])|file:|\b[a-z]:[/\\]|\\\\|[\w.-]+[/\\]", re.I)
@@ -191,6 +189,8 @@ class LocalPlayer(QObject):
         previous, self._frame_tap = self._frame_tap, None
         self._sample_at = float("-inf")
         if widget is not None:
+            from .frame_glance import FrameTap
+
             output = widget.videoSurface()
             self._frame_tap = FrameTap(output, self._sample_frame, self)
             self.player.setVideoOutput([output, self._frame_tap])
@@ -218,6 +218,8 @@ class LocalPlayer(QObject):
         self._sample_at = now
         surface_format = tap.surfaceFormat()
         mirrored = surface_format.scanLineDirection() == surface_format.BottomToTop
+        from .frame_glance import FrameSample
+
         self.frame_sampled.emit(FrameSample(self._video_frame(frame), mirrored))
 
     def _audio(self, buffer):

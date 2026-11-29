@@ -30,14 +30,14 @@ C = {
 
 # Presence states. ring = state colour, fg/soft = chip text/background (fg on soft >= 4.9:1).
 STATE = {
-    "connecting":  {"label": "正在连接",   "ring": "#A79C8C", "fg": "#5A5147", "soft": "#ECE5D9"},
-    "idle":        {"label": "在这儿",     "ring": "#8FA596", "fg": "#2F5D50", "soft": "#DDE8E1"},
-    "listening":   {"label": "在听你说",   "ring": "#4E8A73", "fg": "#2F5D50", "soft": "#DDE8E1"},
-    "thinking":    {"label": "在想",       "ring": "#C08A33", "fg": "#8A5A12", "soft": "#F5E9D2"},
-    "speaking":    {"label": "正在说",     "ring": "#2F5D50", "fg": "#2F5D50", "soft": "#DDE8E1"},
-    "interrupted": {"label": "停下了",     "ring": "#8C8378", "fg": "#5F574E", "soft": "#ECE7E0"},
-    "offline":     {"label": "连接断开",   "ring": "#B0503A", "fg": "#9A3F2B", "soft": "#F7E3DC"},
-    "observing":   {"label": "正在看屏幕", "ring": "#3F6496", "fg": "#34557F", "soft": "#E1E8F3"},
+    "connecting":  {"label": "连接中",   "ring": "#A79C8C", "fg": "#5A5147", "soft": "#ECE5D9"},
+    "idle":        {"label": "在线",     "ring": "#8FA596", "fg": "#2F5D50", "soft": "#DDE8E1"},
+    "listening":   {"label": "输入中",   "ring": "#4E8A73", "fg": "#2F5D50", "soft": "#DDE8E1"},
+    "thinking":    {"label": "思考中",       "ring": "#C08A33", "fg": "#8A5A12", "soft": "#F5E9D2"},
+    "speaking":    {"label": "朗读中",     "ring": "#2F5D50", "fg": "#2F5D50", "soft": "#DDE8E1"},
+    "interrupted": {"label": "已停止",     "ring": "#8C8378", "fg": "#5F574E", "soft": "#ECE7E0"},
+    "offline":     {"label": "已断开",   "ring": "#B0503A", "fg": "#9A3F2B", "soft": "#F7E3DC"},
+    "observing":   {"label": "画面观察中", "ring": "#3F6496", "fg": "#34557F", "soft": "#E1E8F3"},
 }
 
 # Error text colour (never the success/accent colour).

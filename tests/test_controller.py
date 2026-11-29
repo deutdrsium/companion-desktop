@@ -50,7 +50,7 @@ def test_send_think_speak_interrupt_idle(ctl):
     assert ("sync", "start", "a1") in c.backend.calls
     c.stop()
     assert c.state.state == "interrupted"
-    assert bubble.mode == "interrupted" and "还有 1 句没读" in bubble.foot_label.text()
+    assert bubble.mode == "interrupted" and bubble.foot_label.text() == "已停止 · 剩余 1 句未读"
     # bug fix: the subtitle is cleared on stop
     assert c.subtitles.states[-1][0] == "interrupted"
     assert c.backend.generation > gen  # queued synthesis is dropped
@@ -113,7 +113,7 @@ def test_cancel_while_thinking(ctl):
     c.stop()
     assert ("cancel", turn) in c.backend.calls
     assert c.panel.chat.thinking is None
-    assert "可能仍会回复" in users(c)[-1].meta_label.text()
+    assert users(c)[-1].meta_label.text() == "已取消 · 服务端可能继续完成回复"
     c.backend.chat_done.emit(turn, "迟到的回复。")
     assert not replies(c)
 
@@ -124,7 +124,7 @@ def test_sending_while_thinking_waits_for_the_reply(ctl):
     first = c.backend.last_turn()
     c.send("第二条")
     assert len(c.backend.chats) == 1
-    assert users(c)[-1].meta_label.text() == "等她回答后再发"
+    assert users(c)[-1].meta_label.text() == "等待回复完成后发送"
     c.backend.chat_done.emit(first, "好。")
     assert len(c.backend.chats) == 1  # still reading the answer aloud
     c.backend.audio.emit(c.backend.generation, "a", 0, "好。", b"x", False)

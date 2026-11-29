@@ -60,15 +60,15 @@ class SingleInstance:
 def explain(error):
     """Plain-language launch failure: (step, title, detail)."""
     if isinstance(error, config_mod.ConfigError):
-        return 0, "本机设置还没准备好", str(error)
+        return 0, "本地配置尚未就绪", str(error)
     if isinstance(error, TunnelError):
         if str(error) == "timeout":
-            return 1, "暂时连不上服务器", "10 秒内没能建立加密连接。可能是网络不通，或服务器正在重启。"
-        return 1, "暂时连不上服务器", "加密连接被拒绝了。请确认这台电脑的 SSH 登录仍然可用。"
+            return 1, "无法连接服务器", "连接超时（10 秒），请检查网络状态或确认服务器是否正在重启。"
+        return 1, "无法连接服务器", "加密连接被拒绝，请确认本机连接凭据有效。"
     text = str(error)
     if "401" in text or "403" in text or "未授权" in text:
-        return 1, "服务器没认出这台电脑", "桌面连接的授权失效了，需要重新做一次桌面连接设置。"
-    return 1, "暂时连不上服务器", "服务器没有正常响应。可能正在重启，稍后再试。"
+        return 1, "设备授权已失效", "当前设备未通过服务器认证，请重新完成桌面端连接配置。"
+    return 1, "无法连接服务器", "服务器未返回正常响应，可能正在重启，请稍后重试。"
 
 
 class Launch(QObject):
@@ -155,7 +155,7 @@ class Launch(QObject):
         self.card.set_step(2)
         folder = config_mod.data_dir(cfg)
         device = cfg["server"].get("device_session") is True
-        prefs = Prefs()
+        prefs = Prefs(together_enabled=cfg["shared_media_enabled"] is True)
         sub = cfg["subtitle"]
         if sub.get("enabled", True):
             try:
@@ -243,7 +243,7 @@ def main(argv=None):
     lock = SingleInstance(cfg["instance_mutex"])
     if not lock.ok:
         if not args.steam_autostart:
-            QMessageBox.information(None, cfg["title"], "已经在运行了，可以在托盘里找到它。")
+            QMessageBox.information(None, cfg["title"], f"{cfg['title']}已在运行中，可在系统托盘中查看。")
         return 0
     if early_error is None:
         setup_logging(config_mod.data_dir(cfg) / "logs")

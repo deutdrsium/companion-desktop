@@ -518,7 +518,7 @@ class SendButton(QAbstractButton):
 
     def set_mode(self, mode):
         self.mode = mode
-        tip = "发送（Enter）" if mode == "send" else "停下（Esc）"
+        tip = "发送（Enter）" if mode == "send" else "停止（Esc）"
         self.setToolTip(tip)
         self.setAccessibleName(tip)
         self.update()

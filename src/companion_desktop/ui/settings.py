@@ -14,16 +14,16 @@ from .theme import C, STATE
 from .widgets import button, hline, label, set_label_color
 
 PAGES = ("外观", "声音", "字幕", "回复节奏", "观察", "一起听看", "连接")
-TOGETHER_PRIVACY = ("会发送标题、音乐还是电影、播放来源、播放或暂停、进度、当前一句字幕或歌词（已去掉网址）和声音大小的数值。"
-                    "系统里正在放的音乐还会带上歌手名。声音和文件本身留在这台电脑。")
-GLANCE_LABEL = "偶尔看一眼画面"
-GLANCE_PRIVACY = "开启后，镜头大切换时会把一张缩小的画面发给模型看一眼，大约十分钟一次，不保存"
+TOGETHER_PRIVACY = ("仅发送标题、媒体类型、播放来源、播放状态、当前进度、当前字幕或歌词（已过滤网址）及音量数值；"
+                    "系统播放器会附加歌手信息。音频与视频文件本身均保留在本地。")
+GLANCE_LABEL = "允许参考画面"
+GLANCE_PRIVACY = "开启后，在画面明显切换时发送一张低分辨率截帧以理解内容，约每 10 分钟一次，不作留存。"
 
 
 def together_privacy(glance_enabled):
     if glance_enabled:
-        return TOGETHER_PRIVACY + "用桌面播放器看电影时，镜头大切换、暂停或你说话后，还可能发送一张缩小的电影画面。"
-    return TOGETHER_PRIVACY + "画面也留在这台电脑。"
+        return TOGETHER_PRIVACY + "使用桌面播放器观看影片时，在画面切换、暂停或您发言后，可能附加发送一张低分辨率截帧。"
+    return TOGETHER_PRIVACY + "画面内容亦保留在本地，不作上传。"
 
 # Reply-rhythm presets: (min wait, max wait, total cap) in ms.
 RHYTHM_PRESETS = [("快", 300, 1000, 3000), ("适中", 600, 1500, 4000), ("从容", 1500, 3000, 8000)]
@@ -41,13 +41,14 @@ class Prefs(QObject):
                 "tray_hint_shown": False, "together_enabled": True, "together_source": "local_player",
                 "together_frame_glance": False, "study_together_enabled": False}
 
-    def __init__(self, org="CompanionDesktop", app="Panel"):
+    def __init__(self, org="CompanionDesktop", app="Panel", *, together_enabled=True):
         super().__init__()
         self.store = QSettings(org, app)
+        self.defaults = {**self.DEFAULTS, "together_enabled": together_enabled}
 
     def get(self, key, default=None):
         if default is None:
-            default = self.DEFAULTS[key]
+            default = self.defaults[key]
         return self.store.value(key, default, type=type(default))
 
     def set(self, key, value):
@@ -139,7 +140,7 @@ class SubtitlePreview(QWidget):
         p.setPen(Qt.NoPen)
         p.setBrush(g)
         p.drawRoundedRect(r, 12, 12)
-        text = "这是一句字幕预览。"
+        text = "字幕效果预览示例。"
         f = theme.font("message", voice=True)
         f.setPixelSize(max(10, int(20 * self.size / 100)))
         p.setFont(f)
@@ -180,26 +181,26 @@ class VoiceKeyDialog(QDialog):
     def __init__(self, service, parent=None):
         super().__init__(parent)
         self.service = service
-        self.setWindowTitle("配置声音密钥")
+        self.setWindowTitle("配置语音服务密钥")
         self.setObjectName("SettingsWindow")
         self.setAttribute(Qt.WA_StyledBackground, True)
         self.setMinimumWidth(380)
         v = QVBoxLayout(self)
         v.setContentsMargins(22, 20, 22, 18)
         v.setSpacing(10)
-        v.addWidget(label("配置声音密钥", "title"))
-        v.addWidget(label("密钥只用于配置服务器，经加密连接一次性传过去，桌面不会保存。", "body", "ink2", wrap=True))
+        v.addWidget(label("配置语音服务密钥", "title"))
+        v.addWidget(label("密钥仅通过加密通道一次性提交至服务器，本地不作保存。", "body", "ink2", wrap=True))
         self.field = QLineEdit()
         self.field.setEchoMode(QLineEdit.Password)
-        self.field.setPlaceholderText("粘贴语音服务的 API Key")
-        self.field.setAccessibleName("声音密钥")
+        self.field.setPlaceholderText("请输入语音服务密钥")
+        self.field.setAccessibleName("语音服务密钥")
         v.addWidget(self.field)
         self.status = label("", "caption", "ink3", wrap=True)
         v.addWidget(self.status)
         h = QHBoxLayout()
         h.addStretch(1)
         self.cancel = button("取消", "secondary")
-        self.ok = button("保存到服务器", "primary")
+        self.ok = button("保存至服务器", "primary")
         h.addWidget(self.cancel)
         h.addWidget(self.ok)
         v.addLayout(h)
@@ -212,7 +213,7 @@ class VoiceKeyDialog(QDialog):
     def _submit(self):
         key = self.field.text().strip()
         if not key:
-            self.status.setText("请先粘贴密钥。")
+            self.status.setText("请先输入密钥。")
             return
         self.field.clear()
         self.ok.setEnabled(False)
@@ -224,10 +225,10 @@ class VoiceKeyDialog(QDialog):
     def _done(self, _action, ok):
         self.ok.setEnabled(True)
         if ok:
-            self.status.setText("服务器已保存。稍后发一句话试试声音。")
+            self.status.setText("密钥已保存至服务器，发送消息即可测试语音效果。")
             set_label_color(self.status, "accent")
         else:
-            self.status.setText("没能保存。请检查连接，或服务器上是否已有同名配置。")
+            self.status.setText("保存失败，请检查网络连接或确认服务器配置状态。")
             set_label_color(self.status, theme.ERROR_FG)
 
 
@@ -240,7 +241,7 @@ class RhythmPage(QWidget):
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(14)
         v.addWidget(label("回复节奏", "title"))
-        v.addWidget(label("你连着发几句时，她会等你说完再一起回。只影响桌面窗口，QQ 里不变。", "body", "ink2", wrap=True))
+        v.addWidget(label("连续发送多条消息时，将等待输入停顿后再一并回复。仅对桌面端生效，不影响其他端。", "body", "ink2", wrap=True))
         self.presets = Segmented([f"{n} · {lo / 1000:g} 秒" for n, lo, _, _ in RHYTHM_PRESETS] + ["自定义"])
         self.presets.picked.connect(self._preset)
         row = QHBoxLayout()
@@ -252,9 +253,9 @@ class RhythmPage(QWidget):
         cv = QVBoxLayout(self.custom)
         cv.setContentsMargins(0, 0, 0, 0)
         cv.setSpacing(12)
-        for title, desc, hi in (("至少等", "每发一句后至少等这么久，看你是不是还要说。", 5000),
-                                ("最多等", "单句之后最长的等待。", 10000),
-                                ("最多一共等", "连续输入时总等待不超过这个时间。", 30000)):
+        for title, desc, hi in (("最短等待", "每发送一条消息后的基础等待时长。", 5000),
+                                ("最长等待", "单条消息后的最长等待时长。", 10000),
+                                ("总等待上限", "连续输入时的累计等待时长上限。", 30000)):
             box = QVBoxLayout()
             box.setSpacing(4)
             t = QHBoxLayout()
@@ -290,7 +291,7 @@ class RhythmPage(QWidget):
         self.status = label("", "caption", "ink3", wrap=True)
         v.addWidget(self.status)
         btns = QHBoxLayout()
-        self.reset = button("恢复为角色默认", "ghost")
+        self.reset = button("恢复默认设置", "ghost")
         self.save = button("保存", "primary")
         btns.addWidget(self.reset)
         btns.addStretch(1)
@@ -305,7 +306,7 @@ class RhythmPage(QWidget):
         self._setting = False
         self._busy(True)
         if service is None:
-            self.status.setText("这台电脑还没配置回复节奏的服务器命令（见 config/client.example.json）。")
+            self.status.setText("尚未配置回复节奏同步项，请检查本地配置文件。")
             self.skeleton.hide()
             self.presets.setEnabled(False)
 
@@ -363,7 +364,7 @@ class RhythmPage(QWidget):
     def _save(self):
         a, b, c = self.values()
         if not a <= b <= c:
-            self.status.setText("请让“至少等”≤“最多等”≤“最多一共等”。")
+            self.status.setText("请确保“最短等待” ≤ “最长等待” ≤ “总等待上限”。")
             set_label_color(self.status, theme.ERROR_FG)
             return
         self._run("save", self.service.save, (a, b, c))
@@ -377,15 +378,15 @@ class RhythmPage(QWidget):
             return
         self._busy(False)
         stamp = time.strftime("%H:%M")
-        self.status.setText({"load": f"已从服务器读取 · {stamp}", "save": f"已保存 · {stamp}",
-                             "reset": f"已恢复为角色默认 · {stamp}"}[action])
+        self.status.setText({"load": f"已同步服务器配置 · {stamp}", "save": f"已保存 · {stamp}",
+                             "reset": f"已恢复默认设置 · {stamp}"}[action])
         set_label_color(self.status, "ink3")
 
     def _failed(self, _action):
         self._busy(False)
         self.save.setEnabled(self.loaded)
         self.reset.setEnabled(self.loaded)
-        self.status.setText("读取或保存失败。请检查服务器连接，再试一次。")
+        self.status.setText("同步或保存失败，请检查服务器连接后重试。")
         set_label_color(self.status, theme.ERROR_FG)
 
 
@@ -469,9 +470,9 @@ class SettingsWindow(QWidget):
 
     def _appearance(self):
         return [label("外观", "title"),
-                _row("窗口置顶", self._toggle("pinned", "窗口置顶"), "面板总在其他窗口上面。"),
-                _row("关闭窗口时缩到托盘", self._toggle("close_to_tray", "关闭窗口时缩到托盘"),
-                     "退出请用托盘菜单或“更多”里的“退出”。")]
+                _row("窗口置顶", self._toggle("pinned", "窗口置顶"), "使主面板始终保持在其他窗口之上。"),
+                _row("关闭窗口时最小化至托盘", self._toggle("close_to_tray", "关闭窗口时最小化至托盘"),
+                     "如需完全退出，请使用托盘菜单或主面板“更多”中的“退出”。")]
 
     def _voice(self):
         vol = QSlider(Qt.Horizontal)
@@ -480,14 +481,14 @@ class SettingsWindow(QWidget):
         vol.setFixedWidth(220)
         vol.setAccessibleName("音量")
         vol.valueChanged.connect(lambda v: self.prefs.set("volume", v))
-        key = button("配置声音密钥…", "secondary")
+        key = button("配置密钥…", "secondary")
         key.setEnabled(self.voice_service is not None)
         key.clicked.connect(self._voice_key)
         items = [label("声音", "title"),
-                 _row("朗读回复", self._toggle("voice_enabled", "朗读回复"), "关掉后只显示文字，不再请求语音。"),
-                 _row("音量", vol), hline(), _row("声音密钥", key, "首次配置或更换语音服务的密钥时使用。")]
+                 _row("语音朗读", self._toggle("voice_enabled", "语音朗读"), "关闭后仅显示文字回复，不请求语音合成。"),
+                 _row("音量", vol), hline(), _row("语音服务密钥", key, "用于首次配置或更换语音服务密钥。")]
         if self.voice_service is None:
-            items.append(label("这台电脑还没配置声音密钥的服务器命令（见 config/client.example.json）。",
+            items.append(label("尚未配置密钥同步项，请检查本地配置文件。",
                                "caption", "ink3", wrap=True))
         return items
 
@@ -520,7 +521,7 @@ class SettingsWindow(QWidget):
         hold.setRange(5, 50)
         hold.setValue(self.prefs.get("subtitle_hold_ms") // 100)
         hold.setFixedWidth(200)
-        hold.setAccessibleName("说完后保留")
+        hold.setAccessibleName("朗读后停留")
         hold_label = label(f"{hold.value() / 10:.1f} 秒后淡出", "body", "ink2")
         hold.valueChanged.connect(lambda v: (hold_label.setText(f"{v / 10:.1f} 秒后淡出"),
                                              self.prefs.set("subtitle_hold_ms", v * 100)))
@@ -533,18 +534,18 @@ class SettingsWindow(QWidget):
         plate.toggled.connect(lambda on: self.preview.set(nameplate=on))
         url = QLineEdit(self._masked(self.subtitle_url))
         url.setReadOnly(True)
-        url.setAccessibleName("字幕地址（已遮住令牌）")
+        url.setAccessibleName("字幕地址（已隐藏令牌）")
         copy = button("复制", "secondary", tip="复制完整地址")
         copy.clicked.connect(self.copy_subtitle_url)
         url_row = QHBoxLayout()
         url_row.addWidget(url, 1)
         url_row.addWidget(copy)
         return [label("字幕", "title"),
-                label("面板里的当前句高亮总是开启；这里设置 VTube Studio 里的字幕道具。", "body", "ink2", wrap=True),
-                self.preview, _row("样式", style), _row("字号", size_row), _row("说完后保留", hold_row),
+                label("面板内始终高亮当前朗读句；此处配置 VTube Studio 字幕组件样式。", "body", "ink2", wrap=True),
+                self.preview, _row("样式", style), _row("字号", size_row), _row("朗读后停留", hold_row),
                 _row(f"显示“{self.character.name}”名牌", plate), hline(),
-                label("VTube Studio 字幕地址（只在这台电脑有效，别分享）", "body", bold=True), url_row,
-                label("在 VTS 添加 Web Item → 粘贴地址 → 透明背景 → 尺寸 1024 × 200。", "caption", "ink3", wrap=True)]
+                label("VTube Studio 字幕地址（仅限本机访问，请勿分享）", "body", bold=True), url_row,
+                label("在 VTube Studio 中添加网页道具，粘贴此地址并开启透明背景，建议尺寸 1024 × 200。", "caption", "ink3", wrap=True)]
 
     @staticmethod
     def _masked(url):
@@ -555,28 +556,29 @@ class SettingsWindow(QWidget):
         return f"{head}://{host}/••••••••/"
 
     def _observe(self):
-        self.obs_periodic = Toggle(name="定期看看")
-        self.obs_autonomous = Toggle(name="让她自己决定看一眼")
+        self.obs_periodic = Toggle(name="定时观察")
+        self.obs_autonomous = Toggle(name="按需观察")
         self.obs_autonomous.setEnabled(False)
         self.obs_periodic.toggled.connect(self.periodic_toggled)
         self.obs_autonomous.toggled.connect(self.autonomous_toggled)
-        now = button("现在看一下当前窗口", "secondary")
+        now = button("观察当前窗口", "secondary")
         now.clicked.connect(self.look_now)
         return [label("观察", "title"),
-                label("只看当前活动窗口。每次启动都默认关闭；锁屏或 VTube Studio 退出时自动关闭。", "body", "ink2", wrap=True),
-                _row("定期看看", self.obs_periodic, "约每 5 分钟一次。"),
-                _row(f"让{self.character.name}自己决定看一眼", self.obs_autonomous,
-                     "需要新版桌面会话，暂不可用。"),
+                label("仅观察当前活动窗口。每次启动默认关闭，锁屏或 VTube Studio 退出后自动关闭。", "body", "ink2", wrap=True),
+                _row("定时观察", self.obs_periodic, "约每 5 分钟观察一次。"),
+                _row("按需观察", self.obs_autonomous,
+                     "需启用新版桌面会话后方可使用。"),
                 hline(), now]
 
     def _together(self):
         name = self.character.name
         sources = ("local_player", "system_media")
-        source = Segmented(["桌面播放器", "正在播放的软件"])
+        source = Segmented(["桌面播放器", "系统播放器"])
         current = self.prefs.get("together_source")
         source.select(sources.index(current) if current in sources else 0)
         source.picked.connect(lambda i: self.prefs.set("together_source", sources[i]))
         self.together_source = source
+        self.together_toggle = self._toggle("together_enabled", "一起听 / 一起看")
         self.together_note = label("", "caption", theme.ERROR_FG, wrap=True)
         self.together_note.hide()
         self.glance_toggle = self._toggle("together_frame_glance", GLANCE_LABEL)
@@ -585,22 +587,22 @@ class SettingsWindow(QWidget):
         self.glance_privacy = label(together_privacy(self.glance_toggle.isChecked()), "body", "ink2", wrap=True)
         self.glance_toggle.toggled.connect(self._update_glance_privacy)
         return [label("一起听看", "title"),
-                label(f"听歌或看电影时，{name}可以陪着你，偶尔轻声说一两句。每次都要你自己点开始。",
+                label(f"听歌或观影时，{name}可同步陪伴并适时轻声回应。每次需手动发起。",
                       "body", "ink2", wrap=True),
-                _row("一起听 / 一起看", self._toggle("together_enabled", "一起听 / 一起看"),
-                     "关掉后面板和托盘里的入口只会说明为什么不能用；正在进行的会立即结束。"),
-                _row("默认来源", source, "桌面播放器：在面板里选一个本地文件，可加 SRT 字幕或 LRC 歌词。"
-                     "正在播放的软件：跟着 Windows 报告的播放器，只读状态，不替它控制播放。"),
+                _row("一起听 / 一起看", self.together_toggle,
+                     "关闭后将禁用入口，并立即结束当前正在进行的会话。"),
+                _row("默认来源", source, "桌面播放器：选取本地音视频文件，支持加载 SRT 字幕或 LRC 歌词。"
+                     "系统播放器：读取系统当前播放状态，不接管播放控制。"),
                 _row(GLANCE_LABEL, self.glance_toggle, GLANCE_PRIVACY),
                 self.glance_note, self.together_note, hline(),
-                label("会发送什么", "body", bold=True), self.glance_privacy, hline(), self._study()]
+                label("数据与隐私说明", "body", bold=True), self.glance_privacy, hline(), self._study()]
 
     def _study(self):
         name = "一起学习（安静陪伴）"
         self.study_toggle = self._toggle("study_together_enabled", name, default=self.study_enabled)
         self.study_toggle.setEnabled(self.study_enabled is not None)
-        detail = ("每次手动开始。可选的学习目标会发送给服务端，仅用于本次会话。关闭声音时只显示学习状态。"
-                  if self.study_enabled is not None else "需要新版桌面会话。")
+        detail = ("每次需手动发起。可选学习目标仅用于本次会话；关闭语音时仅展示陪伴状态。"
+                  if self.study_enabled is not None else "需启用新版桌面会话后方可使用。")
         return _row(name, self.study_toggle, detail)
 
     def _update_glance_privacy(self):
@@ -608,7 +610,7 @@ class SettingsWindow(QWidget):
 
     def set_frame_glance_available(self, available):
         self.glance_toggle.setEnabled(available)
-        self.glance_note.setText("画面发送需要 HTTPS 或本机连接。当前服务器使用非本机的 HTTP，画面发送已关闭。")
+        self.glance_note.setText("参考画面功能需通过加密或本机连接使用，当前连接方式已自动禁用此项。")
         self.glance_note.setVisible(not available)
         self._update_glance_privacy()
 
@@ -634,7 +636,7 @@ class SettingsWindow(QWidget):
         h.addWidget(logs)
         h.addStretch(1)
         return [label("连接", "title"),
-                label("面板通过加密连接与服务器通信；断开后会自动重连。", "body", "ink2", wrap=True),
+                label("面板通过加密通道与服务器通信，断线后将自动重连。", "body", "ink2", wrap=True),
                 self.conn_status, h]
 
     # ------------------------------------------------------------ behaviour
@@ -649,13 +651,14 @@ class SettingsWindow(QWidget):
 
     def _state(self, state):
         self.avatar.set_state(state.state)
-        conn = {"connecting": "正在连接", "connected": "已连接", "offline": "已断开"}[state.connection]
+        conn = {"connecting": STATE["connecting"]["label"], "connected": "已连接",
+                "offline": STATE["offline"]["label"]}[state.connection]
         self.version.setText(f"{self.version_text} · {conn}")
         if state.connection == "offline":
             retry = state.retry_in_s
             text = state.status_text()
             if not state.connection_closed and state.attempt:
-                text += f"（第 {state.attempt} 次" + (f"，{retry} 秒后）" if retry is not None else "）")
+                text += f"（第 {state.attempt} 次尝试" + (f"，{retry} 秒后重试）" if retry is not None else "）")
             color = theme.ERROR_FG
         elif state.connection == "connecting":
             text, color = "正在连接服务器…", STATE["connecting"]["fg"]
@@ -664,7 +667,7 @@ class SettingsWindow(QWidget):
             if state.permissions is not None:
                 speak = "已授权" if "speak" in state.permissions else "未授权"
                 avatar = "已授权" if "avatar" in state.permissions else "未授权"
-                text += f" 对话{speak}，模型控制{avatar}。"
+                text += f"对话：{speak}，形象控制：{avatar}。"
         self.conn_status.setText(text)
         set_label_color(self.conn_status, color)
 

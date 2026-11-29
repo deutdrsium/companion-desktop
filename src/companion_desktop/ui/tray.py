@@ -24,18 +24,18 @@ class Tray(QObject):
         self.icon = QSystemTrayIcon()
         self.menu = QMenu()
         self.menu.setFixedWidth(250)
-        self.a_show = self._act("显示面板", self.show_panel)
-        self.a_stop = self._act(f"让{character.name}停下", self.stop)
+        self.a_show = self._act("显示主面板", self.show_panel)
+        self.a_stop = self._act("停止朗读", self.stop)
         self.menu.addSeparator()
-        self.a_periodic = self._act("定期看看（每 5 分钟）", None, checkable=True)
+        self.a_periodic = self._act("定时观察（每 5 分钟）", None, checkable=True)
         self.a_periodic.toggled.connect(self.periodic_toggled)
-        self.a_autonomous = self._act(f"让{character.name}自己决定看一眼", None, checkable=True)
+        self.a_autonomous = self._act("按需观察", None, checkable=True)
         self.a_autonomous.toggled.connect(self.autonomous_toggled)
         self.a_autonomous.setEnabled(False)
-        self.a_now = self._act("现在看一下当前窗口", self.look_now)
+        self.a_now = self._act("观察当前窗口", self.look_now)
         self.menu.addSeparator()
         self.a_together = self._act("一起听 / 一起看…", self.together)
-        self._act("复制 VTS 字幕地址", self.copy_subtitle_url)
+        self._act("复制字幕地址", self.copy_subtitle_url)
         self.a_pin = self._act("窗口置顶", None, checkable=True)
         self.a_pin.toggled.connect(self.pin_toggled)
         self._act("设置…", self.open_settings)
@@ -67,7 +67,7 @@ class Tray(QObject):
                 action.blockSignals(False)
 
     def set_together(self, active, verb="一起听"):
-        self.a_together.setText(f"正在{verb} · 显示面板" if active else "一起听 / 一起看…")
+        self.a_together.setText(f"{verb}中 · 显示主面板" if active else "一起听 / 一起看…")
 
     def update_state(self, state):
         s = state.state

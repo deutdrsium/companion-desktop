@@ -12,7 +12,7 @@ from PyQt5.QtCore import QSettings
 from PyQt5.QtGui import QColor, QImage
 from PyQt5.QtMultimedia import QVideoFrame, QVideoSurfaceFormat
 
-from companion_desktop.client import shared_media
+from companion_desktop.client import frame_glance, shared_media
 from companion_desktop.client.connection import frame_glance_allowed
 from companion_desktop.client.device_backend import DeviceBackend
 from companion_desktop.client.frame_glance import FrameSample, jpeg_base64, thumbnail
@@ -361,7 +361,7 @@ def test_8k_frame_callback_and_glance_processing_leave_qt_responsive(qapp, monke
 
     qt_thread = get_ident()
     encode = FrameSample.jpeg
-    compare = shared_media.changed_scene
+    compare = frame_glance.changed_scene
 
     def off_thread(operation):
         def run(*args):
@@ -371,7 +371,7 @@ def test_8k_frame_callback_and_glance_processing_leave_qt_responsive(qapp, monke
         return run
 
     monkeypatch.setattr(FrameSample, "jpeg", off_thread(encode))
-    monkeypatch.setattr(shared_media, "changed_scene", off_thread(compare))
+    monkeypatch.setattr(frame_glance, "changed_scene", off_thread(compare))
     monkeypatch.setattr(shared_media, "LocalPlayer", LocalSource)
 
     async def run():

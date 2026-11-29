@@ -57,7 +57,7 @@ class Composer(QWidget):
     stop = pyqtSignal()
     typing = pyqtSignal(bool)
 
-    DEFAULT_HINT = "Enter 发送 · Shift+Enter 换行 · Esc 让她停下"
+    DEFAULT_HINT = "Enter 发送 · Shift+Enter 换行 · Esc 停止朗读"
 
     def __init__(self, name="她", parent=None):
         super().__init__(parent)
@@ -71,7 +71,7 @@ class Composer(QWidget):
         h.setContentsMargins(12, 7, 6, 7)
         h.setSpacing(8)
         self.entry = Entry()
-        self.entry.setPlaceholderText(f"和{name}说点什么…")
+        self.entry.setPlaceholderText(f"向{name}发送消息…")
         self.entry.setAccessibleName("输入消息")
         self.entry.setFont(theme.font("message"))
         h.addWidget(self.entry, 1)

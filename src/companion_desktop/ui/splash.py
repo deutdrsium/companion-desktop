@@ -6,7 +6,7 @@ from PyQt5.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
 from .paint import StateAvatar, StepIcon
 from .widgets import Card, button, label, set_label_color, shadow
 
-STEPS = ("读取本机设置", "连接服务器", "读取聊天记录", "准备字幕和语音")
+STEPS = ("读取本地配置", "连接服务器", "加载历史消息", "初始化语音与字幕")
 
 
 class LaunchCard(QWidget):
@@ -37,8 +37,8 @@ class LaunchCard(QWidget):
         tv = QVBoxLayout()
         tv.setSpacing(2)
         self.name = character.name
-        self.heading = label(f"正在叫醒{character.name}…", "title")
-        self.detail = label("通常 2–5 秒。VTube Studio 可以先开着。", "caption", "ink3", wrap=True)
+        self.heading = label(f"正在启动{character.name}…", "title")
+        self.detail = label("预计需要 2–5 秒，可先启动 VTube Studio。", "caption", "ink3", wrap=True)
         tv.addWidget(self.heading)
         tv.addWidget(self.detail)
         top.addLayout(tv, 1)
@@ -74,8 +74,8 @@ class LaunchCard(QWidget):
         """Steps before index are done, index is in progress."""
         self.buttons.hide()
         self.avatar.set_state("thinking")
-        self.heading.setText(f"正在叫醒{self.name}…")
-        self.detail.setText("通常 2–5 秒。VTube Studio 可以先开着。")
+        self.heading.setText(f"正在启动{self.name}…")
+        self.detail.setText("预计需要 2–5 秒，可先启动 VTube Studio。")
         for i, (icon, text) in enumerate(self.rows):
             kind = "done" if i < index else "doing" if i == index else "todo"
             icon.set_kind(kind)

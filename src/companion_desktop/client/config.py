@@ -20,7 +20,7 @@ DEFAULTS = {
     "account": {"username": "", "session_id": "", "keyring_service": "CompanionDesktop"},
     "subtitle": {"enabled": True, "port": 18676, "token_file": ""},
     "headset_barge_in": False,
-    "shared_media_enabled": False,
+    "shared_media_enabled": True,
     "study_together_enabled": False,
     "stardew": {"enabled": False, "mcp_url": "http://127.0.0.1:18081/mcp", "watering_tiles": []},
     "avatar": {"mapping": "", "port": 8001, "inputs": ["head_yaw", "head_pitch", "head_roll", "mouth_open", "mouth_form",
@@ -65,21 +65,21 @@ def load(path=None):
             try:
                 data = json.loads(p.read_text(encoding="utf-8"))
             except (OSError, ValueError) as error:
-                raise ConfigError("本机设置文件读不出来，请检查 JSON 格式。") from error
+                raise ConfigError("无法读取本地配置文件，请检查文件格式是否正确。") from error
             cfg = _merge(DEFAULTS, data)
             cfg["_path"] = str(p)
             return cfg
-    raise ConfigError("还没有本机设置。请把 config/client.example.json 复制为 config/client.json 并填写。")
+    raise ConfigError("尚未创建本地配置文件，请参考配置模板完成设置。")
 
 
 def validate(cfg):
     server, account = cfg["server"], cfg["account"]
     if not server.get("api_path"):
-        raise ConfigError("本机设置缺少 server.api_path。")
+        raise ConfigError("本地配置缺少服务路径，请补充后重试。")
     if not (server.get("base_url") or server.get("ssh_target")):
-        raise ConfigError("本机设置缺少服务器地址（server.base_url 或 server.ssh_target）。")
+        raise ConfigError("本地配置缺少服务器地址，请补充后重试。")
     if not account.get("username") or not account.get("session_id"):
-        raise ConfigError("本机设置缺少桌面账号（account.username / account.session_id）。")
+        raise ConfigError("本地配置缺少桌面端账号信息，请补充后重试。")
     return cfg
 
 
@@ -94,5 +94,5 @@ def api_key(cfg):
     import keyring
     key = keyring.get_password(cfg["account"]["keyring_service"], cfg["account"]["username"])
     if not key:
-        raise ConfigError("桌面连接尚未完成设置：凭据管理器里没有连接密钥。")
+        raise ConfigError("桌面连接尚未完成授权配置，未在凭据管理器中找到连接密钥。")
     return key

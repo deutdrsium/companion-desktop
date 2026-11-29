@@ -16,11 +16,11 @@ from .widgets import Card, button, hline, label, shadow
 # today's server answer when the five-minute minimum has not passed yet.
 RESULTS = {
     "observed": ("observing", "已观察"),
-    "skipped": ("interrupted", "窗口已跳过"),
+    "skipped": ("interrupted", "已跳过当前窗口"),
     "unchanged": ("interrupted", "画面无变化"),
-    "waiting": ("interrupted", "刚看过，稍后再看"),
+    "waiting": ("interrupted", "观察冷却中"),
     "unavailable": ("offline", "设备不可用"),
-    "failed": ("offline", "失败"),
+    "failed": ("offline", "观察失败"),
 }
 
 
@@ -78,20 +78,20 @@ class ObservePopover(Layer):
         v = QVBoxLayout(card)
         v.setContentsMargins(18, 16, 18, 14)
         v.setSpacing(10)
-        v.addWidget(label(f"{name}能看到什么", "title"))
-        v.addWidget(label("只看当前活动窗口。锁屏、VTube Studio 退出或关掉开关时立刻停止。", "caption", "ink3", wrap=True))
+        v.addWidget(label("屏幕观察", "title"))
+        v.addWidget(label("仅限当前活动窗口。锁屏、VTube Studio 退出或关闭开关后将立即停止。", "caption", "ink3", wrap=True))
         v.addWidget(hline())
-        self.periodic = Toggle(name="定期看看")
-        self.autonomous = Toggle(name=f"让{name}自己决定看一眼")
+        self.periodic = Toggle(name="定时观察")
+        self.autonomous = Toggle(name="按需观察")
         self.last_chip = Chip("observing", " ", small=True)
         self.last_chip.hide()
         self.autonomous_note = label("", "caption", "ink3", wrap=True)
-        v.addWidget(self._row("定期看看", "约每 5 分钟一次。看到的不一定会说出来。", self.periodic, self.last_chip))
-        v.addWidget(self._row(f"让{name}自己决定看一眼", "聊天中她觉得需要时才看，有冷却；默认关闭。",
+        v.addWidget(self._row("定时观察", "约每 5 分钟观察一次，仅在必要时主动提及。", self.periodic, self.last_chip))
+        v.addWidget(self._row("按需观察", "对话中按需触发，设有冷却间隔，默认关闭。",
                               self.autonomous, self.autonomous_note))
         v.addWidget(hline())
-        self.now = button("现在看一下当前窗口", "secondary")
-        self.now.setToolTip("只看这一次，不会打开任何持续观察")
+        self.now = button("观察当前窗口", "secondary")
+        self.now.setToolTip("仅单次观察，不会开启持续权限")
         v.addWidget(self.now)
         self.history = label("", "caption", "ink3", wrap=True)
         v.addWidget(self.history)
@@ -99,7 +99,7 @@ class ObservePopover(Layer):
         self.periodic.toggled.connect(self.periodic_toggled)
         self.autonomous.toggled.connect(self.autonomous_toggled)
         self.now.clicked.connect(self.look_now)
-        self.set_autonomous_available(False, "需要新版桌面会话，暂不可用")
+        self.set_autonomous_available(False, "需启用新版桌面会话后方可使用")
         self._render_history()
 
     @staticmethod
@@ -143,39 +143,39 @@ class ObservePopover(Layer):
 
     def set_busy(self, busy):
         self.now.setEnabled(not busy)
-        self.now.setText("正在看…" if busy else "现在看一下当前窗口")
+        self.now.setText("正在观察…" if busy else "观察当前窗口")
 
     def add_result(self, result, at=None):
         at = at or time.time()
         self.recent.insert(0, (at, result))
         del self.recent[5:]
         state, text = RESULTS.get(result, RESULTS["failed"])
-        self.last_chip.set(state, f"上次 {time.strftime('%H:%M', time.localtime(at))} · {text}")
+        self.last_chip.set(state, f"上次观察：{time.strftime('%H:%M', time.localtime(at))} · {text}")
         self.last_chip.show()
         self._render_history()
 
     def _render_history(self):
         if not self.recent:
-            self.history.setText("还没有看过。")
+            self.history.setText("暂无观察记录。")
             return
         parts = [f"{time.strftime('%H:%M', time.localtime(at))} {RESULTS.get(r, RESULTS['failed'])[1]}"
                  for at, r in self.recent[:3]]
-        self.history.setText("最近：" + " · ".join(parts))
+        self.history.setText("最近记录：" + " · ".join(parts))
 
 
 CONSENT = {
-    "periodic": ("让{name}定期看看你的屏幕？", "开启定期观察", [
-        "只截取当前活动窗口，约每 5 分钟一次。",
-        "锁屏、VTube Studio 退出、关闭开关或关掉面板时立刻停止。",
-        "每次启动都默认关闭，需要你重新打开。",
-        "图片默认只用于这一次观察；需要记住的内容按现有记忆规则处理。",
-    ], "“让{name}自己决定看一眼”是另一个开关，这里不会一起打开。"),
-    "autonomous": ("让{name}自己决定什么时候看一眼？", "允许她自己决定", [
-        "只截取当前活动窗口，只在聊天中她觉得需要时才看，有冷却。",
-        "锁屏、VTube Studio 退出、关闭开关或关掉面板时立刻停止。",
-        "每次启动都默认关闭，需要你重新打开。",
-        "图片默认只用于这一次观察；需要记住的内容按现有记忆规则处理。",
-    ], "“定期看看”是另一个开关，这里不会一起打开。"),
+    "periodic": ("确认开启屏幕定时观察？", "开启定时观察", [
+        "仅截取当前活动窗口，频率约为每 5 分钟一次。",
+        "锁屏、VTube Studio 退出、关闭开关或关闭面板后立即停止。",
+        "每次启动程序默认关闭，需手动重新开启。",
+        "截图仅用于本次理解，不作本地留存；涉及长期信息按既有记忆规则处理。",
+    ], "此开关独立于“按需观察”，不会连带开启。"),
+    "autonomous": ("确认开启屏幕按需观察？", "开启按需观察", [
+        "仅在对话需要时截取当前活动窗口，并受冷却间隔限制。",
+        "锁屏、VTube Studio 退出、关闭开关或关闭面板后立即停止。",
+        "每次启动程序默认关闭，需手动重新开启。",
+        "截图仅用于本次理解，不作本地留存；涉及长期信息按既有记忆规则处理。",
+    ], "此开关独立于“定时观察”，不会连带开启。"),
 }
 
 
@@ -209,7 +209,7 @@ class ConsentDialog(Layer):
         v.addWidget(label(note.format(name=name), "caption", "ink3", wrap=True))
         btns = QHBoxLayout()
         btns.addStretch(1)
-        self.no = button("先不要", "secondary")
+        self.no = button("暂不开启", "secondary")
         self.yes = button(ok, "primary")
         btns.addWidget(self.no)
         btns.addWidget(self.yes)
