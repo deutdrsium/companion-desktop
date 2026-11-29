@@ -25,6 +25,7 @@ from .study_together import END_TIMEOUT, REQUEST_TIMEOUT, StudyTogether
 
 log = logging.getLogger(__name__)
 SCREEN_END_GRACE_SECONDS = 1.25
+STUDY_OBSERVE_RESPONSE_LIMIT = 32 * 1024
 
 
 def _vts_cursor(model_position):
@@ -151,25 +152,45 @@ class DeviceBackend(LegacyBackend):
         request.setHeader(QNetworkRequest.ContentTypeHeader, "application/json")
         request.setAttribute(QNetworkRequest.RedirectPolicyAttribute, QNetworkRequest.ManualRedirectPolicy)
         reply = self._study_network.post(request, data)
+        reply.setReadBufferSize(STUDY_OBSERVE_RESPONSE_LIMIT + 1)
         finished = self.loop.create_future()
+        oversized = False
 
         def complete():
             if not finished.done():
                 finished.set_result(None)
 
+        def check_size():
+            nonlocal oversized
+            size = reply.header(QNetworkRequest.ContentLengthHeader)
+            if (reply.bytesAvailable() > STUDY_OBSERVE_RESPONSE_LIMIT
+                    or (isinstance(size, int) and size > STUDY_OBSERVE_RESPONSE_LIMIT)):
+                oversized = True
+                if not reply.isFinished():
+                    reply.abort()
+
+        reply.metaDataChanged.connect(check_size)
+        reply.readyRead.connect(check_size)
         reply.finished.connect(complete)
         try:
             if not reply.isFinished():
                 await finished
+            check_size()
+            if oversized:
+                raise ProtocolError("response_too_large")
             status = reply.attribute(QNetworkRequest.HttpStatusCodeAttribute)
             if status in (401, 403, 404):
                 raise ProtocolError("unsupported_protocol" if status == 404 else "unauthorized")
-            if reply.error() != QNetworkReply.NoError or status != 200:
+            if status != 409 and (status != 200 or reply.error() != QNetworkReply.NoError):
                 raise ConnectionError("connection_lost")
             try:
-                return json.loads(reply.readAll().data())
-            except ValueError:
+                response = json.loads(reply.read(STUDY_OBSERVE_RESPONSE_LIMIT))
+            except (ValueError, RecursionError):
                 raise ProtocolError("invalid_response") from None
+            if status == 409:
+                error = response.get("error") if isinstance(response, dict) else None
+                raise ProtocolError(error if isinstance(error, str) and error else "invalid_response")
+            return response
         finally:
             if not reply.isFinished():
                 reply.abort()

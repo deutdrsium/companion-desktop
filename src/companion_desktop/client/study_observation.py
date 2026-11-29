@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from PyQt5.QtCore import QObject, QTimer, Qt, pyqtSignal
 
-from ..contracts.wire import ProtocolError
+from ..contracts.wire import ProtocolError, uint, utterance
 from .protocol import desktop_locked, vts_running
 from .study_together import REQUEST_TIMEOUT
 
@@ -18,13 +18,22 @@ NUDGE_INTERVAL = 900
 SAMPLE_INTERVAL = 5
 GUARD_INTERVAL_MS = 250
 LOCKED_NOTICE = "系统已锁屏，学习观察已自动暂停"
+OBSERVATION_STOP_REASONS = {
+    "disabled", "study_disabled", "study_nudges_disabled", "unauthorized", "unsupported",
+    "not_supported", "unsupported_protocol", "unsupported_operation", "unsupported_action",
+    "unknown_operation", "unknown_action", "unsupported_endpoint", "not_implemented",
+    "stale_session", "stale_study_session", "stale_revision", "ended", "yielded",
+}
 SENSITIVE = re.compile(
-    r"(?<![a-z0-9])(?:1password|bitwarden(?:portable)?|keepass(?:xc|2)?|lastpass|dashlane|roboform|nordpass|enpass|"
+    r"(?<![a-z0-9])(?:1password|bitwarden(?:portable)?|keepass(?:xc|2)?|lastpass|dashlane|"
+    r"roboform|nordpass|enpass|icloud[\s_-]*passwords?|proton[\s_-]*pass|"
     r"bank(?:ing)?|payments?|paypal|alipay|venmo|stripe|revolut|wise|zelle|"
     r"wechat(?:work|appex)?|weixin|wxwork|qq(?:nt)?|telegram(?:desktop)?|discord(?:ptb|canary)?|"
-    r"slack|whatsapp|signal|messenger|teams|ms-teams|skype|line|element|incognito|inprivate|"
+    r"slack|whatsapp(?:beta)?|signal|messenger|teams|ms-teams|skype|line|zalo(?:pc)?|kakaotalk|"
+    r"feishu|lark|dingtalk|element|incognito|inprivate|otp|"
     r"direct[\s_-]+messages?|private[\s_-]+(?:browsing|window|mode|tab|messages?))(?![a-z0-9])|"
-    r"密码管理|银行|网银|支付|付款|微信|无痕|隐私浏览|私密浏览|隐身窗口|私聊|聊天记录"
+    r"银行|銀行|账户|帳戶|余额|餘額|密码|密碼|支付|付款|转账|轉帳|网银|網銀|钱包|錢包|验证码|驗證碼|"
+    r"微信|飞书|飛書|钉钉|釘釘|无痕|無痕|隐私浏览|隱私瀏覽|私密浏览|私密瀏覽|隐身窗口|隱身視窗|私聊|聊天记录|聊天記錄"
 )
 BROWSERS = {
     "chrome", "chromium", "msedge", "firefox", "brave", "vivaldi", "opera", "opera gx",
@@ -37,15 +46,31 @@ APP_CATEGORIES = {
     "acrord32": "reading", "acrobat": "reading", "sumatrapdf": "reading", "kindle": "reading",
     "winword": "writing", "notepad": "writing", "notepad++": "writing", "obsidian": "writing",
 }
+SECRET_VALUE = (
+    r"""(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|“[^”]*(?:”|$)|‘[^’]*(?:’|$)|[^\s;,"'|<>]+)"""
+)
+CREDENTIAL_SEPARATOR = r"""["'”’]?(?:\s*[:=]\s*|\s+)"""
+COOKIE_PAIR = rf"[\w.-]+=\s*{SECRET_VALUE}"
+CREDENTIALS = re.compile(
+    rf"""(?ix)
+    (?<![a-z0-9])["'“‘]?
+    (?:(?:set-)?cookie{CREDENTIAL_SEPARATOR}(?:{COOKIE_PAIR}(?:\s*;\s*{COOKIE_PAIR})*|{SECRET_VALUE})
+      |(?:(?:access|refresh|id|auth|session|csrf)[_ -]?)?
+       (?:token|secret|password|passwd|api[_ -]?key|authorization|auth|bearer|session(?:[_ -]?id)?)
+       {CREDENTIAL_SEPARATOR}(?:(?:bearer|basic)\s+)?{SECRET_VALUE})
+    """
+)
 PRIVATE_TEXT = re.compile(
     r"""(?ix)
-    (?:\b[a-z][\w+.-]*://|(?<!\w)//(?=[a-z0-9])|
+    (?:\b[a-z][\w+.-]*://|(?<!\w)//(?=[a-z0-9\[])|
        \b(?:https?|about|blob|data|file|javascript|mailto|tel|urn):)[^\s<>"']*
     |[\w.+%+-]+@[\w.-]+
+    |(?<![a-z0-9:])
+       (?:\[(?=[0-9a-f:.]*:)[0-9a-f:.]+(?:%[\w.~%-]+)?\](?::\d+)?
+          |(?=[0-9a-f:.]*:[0-9a-f:.]*:)[0-9a-f:]+(?:\.\d{1,3}\.\d{1,3}\.\d{1,3})?(?:%[\w.~%-]+)?)
+       (?:[/\?#][^\s<>"']*)?(?![a-f0-9:])
     |\b(?:(?:[\w-]+\.)+[a-z]{2,63}|(?:\d{1,3}\.){3}\d{1,3}|localhost(?=[:/]))(?::\d+)?(?:[/\?#][^\s<>"']*)?
     |(?:\b[a-z]:\\|\\\\)[^\s<>"']+
-    |(?<![a-z0-9])(?:bearer|token|secret|password|api[_ -]?key|authorization)(?:\s*[:=]\s*|\s+)
-       ["']?[\w./+=-]+
     |\b(?:gh[pousr]_|github_pat_|sk-(?:proj-)?|xox[baprs]-)[\w-]+
     |\d(?:[\s().-]*\d){5,}
     |(?<![a-z0-9_])[a-z0-9_+/-]{20,}={0,2}(?![a-z0-9_])
@@ -70,9 +95,33 @@ def summarize_window(app_name, window_title):
                 or bool(SENSITIVE.search(f"{app_name} {window_title}".casefold())))
     if redacted:
         return {"app_name": "", "window_title": "", "category": "redacted", "redacted": True}
-    return {"app_name": PRIVATE_TEXT.sub("…", app_name).strip()[:64],
-            "window_title": PRIVATE_TEXT.sub("…", window_title).strip()[:120],
+    return {"app_name": _mask_private_text(app_name)[:64],
+            "window_title": _mask_private_text(window_title)[:120],
             "category": APP_CATEGORIES.get(app_name.casefold(), "other"), "redacted": False}
+
+
+def _mask_private_text(text):
+    return PRIVATE_TEXT.sub("…", CREDENTIALS.sub("…", text)).strip()
+
+
+def _nudge_text(nudge, nudge_id):
+    if not isinstance(nudge, dict) or nudge.get("nudge_id") != nudge_id:
+        return None
+    segments = nudge.get("segments")
+    if not isinstance(segments, list) or not segments:
+        return None
+    for segment in segments:
+        if (not utterance(segment) or segment["turn_id"] != nudge_id or segment["utterance_id"] != nudge_id
+                or not _short_text(segment["text"])):
+            return None
+    if len({segment["segment_id"] for segment in segments}) != len(segments):
+        return None
+    text = nudge.get("text")
+    return text.strip() if _short_text(text) else None
+
+
+def _short_text(text):
+    return isinstance(text, str) and 0 < len(text) <= 120 and bool(text.strip()) and text == _without_controls(text)
 
 
 def foreground_window():
@@ -130,46 +179,58 @@ class StudyObservation(QObject):
         self.study, self._authorized = study, authorized
         self._sample, self._locked, self._running, self._idle = sample, locked, running, idle
         self.ready = lambda: False
+        self.presenting = lambda: False
         self.enabled = False
-        self.focus_seconds = 0
-        self._session = self._task = self._attempted_at = self._sampled_at = None
-        self._started_at = None
-        self._locked_notice = self._focused = self._presented = self._rejected = False
+        self._session = self._task = None
+        self._next_eligible_at = float("-inf")
+        self._presented = self._rejected = False
+        self._reset_samples()
         self.timer = QTimer(self, interval=GUARD_INTERVAL_MS, timerType=Qt.PreciseTimer)
         self.timer.timeout.connect(self.tick)
         study.changed.connect(self.session_changed)
 
     def set_enabled(self, enabled):
         self.enabled = bool(enabled and self.study.enabled)
-        if not self.enabled:
-            self.focus_seconds = 0
         self.session_changed()
 
     def session_changed(self):
         session = self.study.session if self.study.state == "active" else None
         if self._session is not session:
             self._session = session
-            self.focus_seconds = 0
-            self._started_at = self._attempted_at = self._sampled_at = None
-            self._focused = self._rejected = False
+            self._reset_samples()
+            self._next_eligible_at = float("-inf")
+            self._rejected = False
             self.interrupt()
         if not self._active(session):
             self.timer.stop()
-            self._started_at = self._sampled_at = None
-            self._focused = self._locked_notice = False
+            self._reset_samples()
             self.interrupt()
-        elif not self.timer.isActive():
+        elif self._started_at is None:
             self._started_at = self.study.clock()
             self.timer.start()
             self.tick()
+
+    def _reset_samples(self):
+        self.focus_seconds = 0
+        self._started_at = self._sampled_at = None
+        self._focused = self._locked_notice = False
 
     def _active(self, session):
         return (self.enabled and session is not None and self.study.is_active(session)
                 and self._authorized() and not self._rejected)
 
-    def allows(self, session, *, check_running=True):
-        return (self._active(session) and self.ready() and not self._locked()
-                and self._idle() and (not check_running or self._running()))
+    def _ready(self, session):
+        return self._active(session) and self.ready() and not self._locked() and self._idle() and self._running()
+
+    def _foreground(self):
+        window = self._sample()
+        return summarize_window(*window) if window else None
+
+    def allows(self, session):
+        if not self._ready(session):
+            return False
+        observation = self._foreground()
+        return observation is not None and not observation["redacted"]
 
     def interrupt(self):
         if self._task is not None:
@@ -200,16 +261,22 @@ class StudyObservation(QObject):
         if not idle:
             self.interrupt()
         now = self.study.clock()
-        if self._sampled_at is not None and now - self._sampled_at < SAMPLE_INTERVAL:
+        sample_due = self._sampled_at is None or now - self._sampled_at >= SAMPLE_INTERVAL
+        if not (sample_due or self.presenting() or (self._task is not None and self._focused)):
             return
-        window = self._sample()
-        observation = summarize_window(*window) if window else None
+        observation = self._foreground()
+        focused = observation is not None and not observation["redacted"]
+        if not focused and (self._focused or self._presented):
+            self.interrupt()
+        if not sample_due:
+            self._focused = self._focused and focused
+            return
         if self._sampled_at is not None and self._focused:
             self.focus_seconds += min(SAMPLE_INTERVAL, now - self._sampled_at)
         self._sampled_at = now
-        self._focused = observation is not None and not observation["redacted"]
+        self._focused = focused
         if (not idle or observation is None or self._task is not None or now - self._started_at < NUDGE_INTERVAL
-                or (self._attempted_at is not None and now - self._attempted_at < NUDGE_INTERVAL)):
+                or now < self._next_eligible_at):
             return
         observation["focus_seconds"] = int(self.focus_seconds)
         self._task = self.study.loop.create_task(self._observe(session, observation))
@@ -222,26 +289,44 @@ class StudyObservation(QObject):
                    "request_nudge": not observation["redacted"]}
 
         def current(_):
-            return self._task is task and self.allows(session)
+            if self._task is not task:
+                return False
+            return self.allows(session) if payload["request_nudge"] else self._ready(session)
 
         try:
             if not current(True):
                 return
-            self._attempted_at = self.study.clock()
+            self._next_eligible_at = self.study.clock() + NUDGE_INTERVAL
             response = await asyncio.wait_for(
                 session.request("observe", payload, before_send=current), REQUEST_TIMEOUT)
-            if (current(True) and isinstance(response, dict) and response.get("ok") is True
-                    and response.get("study_id") == session.study_session_id and response.get("nudge_id") == nudge_id):
-                self._attempted_at = self.study.clock()
-                nudge = response.get("nudge")
-                if (payload["request_nudge"] and response.get("action") == "nudge" and isinstance(nudge, dict)
-                        and nudge.get("nudge_id") == nudge_id and isinstance(nudge.get("text"), str)
-                        and (text := _without_controls(nudge["text"]).strip()) and len(text) <= 120):
-                    self._task = None
-                    self._presented = True
-                    self.nudge.emit(session, text)
+            if self._task is not task or not self._active(session) or not isinstance(response, dict):
+                return
+            if response.get("ok") is not True:
+                for field in ("error", "reason", "message", "status"):
+                    error = response.get(field)
+                    if isinstance(error, str):
+                        code = re.sub(r"[\s-]+", "_", error.strip().rstrip(".").casefold())
+                        if code in OBSERVATION_STOP_REASONS:
+                            raise ProtocolError(code)
+                return
+            if response.get("study_id") != session.study_session_id or response.get("nudge_id") != nudge_id:
+                return
+            reason = response.get("reason")
+            if isinstance(reason, str) and reason in OBSERVATION_STOP_REASONS:
+                raise ProtocolError(reason)
+            wait = response.get("next_eligible_in_seconds")
+            delay = max(NUDGE_INTERVAL, min(wait, 2**53 - 1)) if uint(wait) else NUDGE_INTERVAL
+            self._next_eligible_at = self.study.clock() + delay
+            if not payload["request_nudge"] or response.get("action") != "nudge":
+                return
+            text = _nudge_text(response.get("nudge"), nudge_id)
+            if text and current(True):
+                self._task = None
+                self._presented = True
+                self.nudge.emit(session, text)
         except ProtocolError as error:
-            if self._task is task and str(error) in {"unauthorized", "unsupported_protocol", "stale_session"}:
+            if self._task is task and str(error) in OBSERVATION_STOP_REASONS:
+                self._task = None
                 self._rejected = True
                 self.session_changed()
         except (ConnectionError, TimeoutError, asyncio.TimeoutError):

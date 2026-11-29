@@ -105,6 +105,7 @@ class Controller(QObject):
             self._update_study()
         if self.study_observation is not None:
             self.study_observation.ready = self._study_ready
+            self.study_observation.presenting = self._study_presenting
             self.study_observation.notice.connect(lambda text: self.panel.flash("idle", text))
             self.study_observation.nudge.connect(self._play_study_nudge)
             self.study_observation.cancelled.connect(self._cancel_study_nudge)
@@ -631,6 +632,9 @@ class Controller(QObject):
         return (not self.quitting and not self.state.typing and self.active_turn is None and not self.outbox
                 and self.state.presence in ("idle", "speaking") and self.reading is None)
 
+    def _study_presenting(self):
+        return self._study_nudge is not None or self.panel.study_nudge_timer.isActive()
+
     def _play_study_greeting(self, session, text):
         if self._media_ready() and self._study_voice_enabled() and self.study_together.allow_greeting(session):
             self._study_greeting = session
@@ -646,6 +650,9 @@ class Controller(QObject):
             self.subtitles.set_state("interrupted")
 
     def _play_study_nudge(self, session, text):
+        if not self.study_observation.allows(session):
+            self.study_observation.interrupt()
+            return
         self.panel.show_study_nudge(text)
         if self._study_voice_enabled():
             self._study_nudge = session
@@ -663,8 +670,7 @@ class Controller(QObject):
 
     def _presentation_allowed(self):
         if self._study_nudge is not None:
-            if (self._study_voice_enabled()
-                    and self.study_observation.allows(self._study_nudge, check_running=False)):
+            if self._study_voice_enabled() and self.study_observation.allows(self._study_nudge):
                 return True
             self.study_observation.interrupt()
             return False

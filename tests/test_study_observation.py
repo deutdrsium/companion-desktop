@@ -1,6 +1,7 @@
 """Offline coverage for opt-in study window summaries and nudges."""
 
 import asyncio
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from threading import Event, Thread
@@ -9,7 +10,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from companion_desktop.client.device_backend import STUDY_OBSERVE_RESPONSE_LIMIT
 from companion_desktop.client.study_observation import summarize_window
+from companion_desktop.contracts.wire import ProtocolError
 from companion_desktop.games.stardew.adapter import StardewBridge
 from companion_desktop.ui.settings import PAGES, Prefs
 from test_study_together import REF, rig, subtitle_server
@@ -21,7 +24,8 @@ NUDGE = "请适时休息。"
 @pytest.fixture
 def observation(rig, monkeypatch):
     state = SimpleNamespace(now=0, locked=False, running=True, idle=True, window=("Code.exe", "Example project"),
-                            reads=0, requests=[], cancelled=0, late=False, mismatch=None)
+                            reads=0, requests=[], cancelled=0, late=False, mismatch=None,
+                            transform=lambda result: result)
     state.release = asyncio.Event()
     state.release.set()
     observe = rig.backend.study_observation
@@ -42,12 +46,15 @@ def observation(rig, monkeypatch):
             assert not before_send(True)
             if not state.late:
                 raise
-        result = {"ok": True, "study_id": payload["study_id"], "nudge_id": payload["nudge_id"], "action": "nudge",
+        identifier = payload["nudge_id"]
+        segment = {"turn_id": identifier, "utterance_id": identifier, "segment_id": "0",
+                   "text": NUDGE, "audio_id": None, "cues": []}
+        result = {"ok": True, "study_id": payload["study_id"], "nudge_id": identifier, "action": "nudge",
                   "reason": "eligible", "next_eligible_in_seconds": 900,
-                  "nudge": {"nudge_id": payload["nudge_id"], "text": NUDGE, "segments": []}}
+                  "nudge": {"nudge_id": identifier, "text": NUDGE, "segments": [segment]}}
         if state.mismatch:
             result[state.mismatch] = "stale"
-        return result
+        return state.transform(result)
 
     monkeypatch.setattr(rig.study, "clock", lambda: state.now)
     monkeypatch.setattr(rig.study, "_new_request", lambda: request)
@@ -112,6 +119,17 @@ def test_observation_is_off_at_start_and_independent_of_screen_capture(rig, obse
     ("Documents.exe", "无痕模式"), ("chrome.exe", "A title with no private-mode marker"),
     ("firefox.exe", "A title with no private-mode marker"), ("Ｂｉｔｗａｒｄｅｎ.exe", "Test vault"),
     ("Editor.exe", "ＡＬＩＰＡＹ\x00 example"), ("Editor.exe", "We\u200bChat example"),
+    ("Zalo.exe", "Example chat"), ("iCloudPasswords.exe", "Example vault"),
+    ("KakaoTalk.exe", "Example chat"), ("Signal.exe", "Example chat"), ("WhatsApp.exe", "Example chat"),
+    ("Line.exe", "Example chat"), ("Messenger.exe", "Example chat"), ("Feishu.exe", "Example chat"),
+    ("DingTalk.exe", "Example chat"), ("Teams.exe", "Example chat"), ("ProtonPass.exe", "Example vault"),
+    ("Enpass.exe", "Example vault"), ("Dashlane.exe", "Example vault"), ("RoboForm.exe", "Example vault"),
+    ("NordPass.exe", "Example vault"), ("LastPass.exe", "Example vault"), ("KeePass.exe", "Example vault"),
+    ("Editor.exe", "銀行帳戶餘額"), ("Editor.exe", "帳戶"), ("Editor.exe", "餘額"),
+    ("Editor.exe", "密碼"), ("Editor.exe", "驗證碼"), ("Editor.exe", "密码"),
+    ("Editor.exe", "轉帳"), ("Editor.exe", "錢包"), ("Editor.exe", "網銀"), ("Editor.exe", "OTP"),
+    ("Editor.exe", "转账"), ("Editor.exe", "钱包"), ("Editor.exe", "网银"),
+    ("Editor.exe", "账户"), ("Editor.exe", "余额"), ("Editor.exe", "验证码"),
 ])
 def test_sensitive_window_never_leaves_app_or_title(app, title):
     assert summarize_window(app, title) == {"app_name": "", "window_title": "", "category": "redacted",
@@ -129,6 +147,23 @@ def test_summary_filters_secrets_before_truncating():
         "\x00", "test", "relative", "hidden", "1234", "9012", "short-secret", "alphaBeta", "ghp_",
         "127.", "abcdefghijklmnop"))
     assert len(summarize_window("复" * 100, "Example")["app_name"]) == 64
+
+
+@pytest.mark.parametrize("secret", [
+    "2001:0db8:abcd:0012:0000:0000:0000:00ff", "2001:db8::f", "::1", "::", "2001:db8::",
+    "::ffff:192.0.2.1", "fe80::1%ethernet", "[2001:db8::12]:8080/path", "//[2001:db8::12]:8080/path",
+    'token="foo bar"', "secret='a b'", 'Bearer "some phrase"', "Bearer 'some phrase'",
+    "Bearer abc.def.ghi", 'Authorization: Bearer "two words"', "auth=short", "token=aa=bb",
+    'passwd="two words"', "password=two-words", 'apikey="two words"', "api_key='two words'",
+    'session_id="two words"', 'cookie="first=value; second=other"',
+    "Cookie: first=one; second=two", 'Cookie: session="foo bar"; theme=other',
+    '"session":"two words"', 'refresh_token="two words"', r'token="escaped \" phrase"',
+    "secret=“two words”", 'https://example.test/?token="foo bar"',
+])
+def test_summary_masks_entire_sensitive_value(secret):
+    result = summarize_window("Code.exe", f"Start {secret} | End")
+    assert not result["redacted"]
+    assert result["window_title"] == "Start … | End"
 
 
 def test_warmup_cooldown_and_cloud_envelope(rig, observation):
@@ -165,7 +200,7 @@ def test_redacted_request_cannot_present_a_nudge(rig, observation):
     assert rig.controller.panel.study_nudge.isHidden()
 
 
-@pytest.mark.parametrize("block", ["lock", "vts", "desktop_input", "typing", "thinking", "dialogue", "speaking",
+@pytest.mark.parametrize("block", ["lock", "vts", "sensitive", "desktop_input", "typing", "thinking", "dialogue", "speaking",
                                   "off", "end", "media", "game", "disconnect", "revoke"])
 @pytest.mark.parametrize("phase", ["pending", "playing"])
 def test_interrupt_cancels_request_or_playing_nudge(rig, observation, monkeypatch, block, phase):
@@ -189,6 +224,9 @@ def test_interrupt_cancels_request_or_playing_nudge(rig, observation, monkeypatc
         assert controller.panel.toast.text == "系统已锁屏，学习观察已自动暂停"
     elif block == "vts":
         observation.running = False
+        observe.tick()
+    elif block == "sensitive":
+        observation.window = ("Zalo.exe", "Example chat")
         observe.tick()
     elif block == "desktop_input":
         observation.idle = False
@@ -242,6 +280,68 @@ def test_unmatched_response_cannot_present(rig, observation, mismatch):
     assert not rig.speech and rig.controller.panel.study_nudge.isHidden()
 
 
+def test_response_rechecks_foreground_even_before_the_guard_tick(rig, observation):
+    observation.start()
+    observation.release.clear()
+    observation.tick(900)
+    observation.window = ("iCloudPasswords.exe", "Example vault")
+    observation.release.set()
+    rig.settle()
+    assert len(observation.requests) == 1
+    assert not rig.speech and rig.controller.panel.study_nudge.isHidden()
+
+
+@pytest.mark.parametrize("guard", ["vts", "sensitive"])
+def test_pcm_checks_vts_and_foreground_before_next_poll(rig, observation, monkeypatch, guard):
+    observation.start()
+    observation.tick(900)
+    generation, _ = rig.speech[0]
+    if guard == "vts":
+        observation.running = False
+    else:
+        observation.window = ("Editor.exe", "銀行帳戶餘額")
+    queued = []
+    monkeypatch.setattr(rig.controller.player, "enqueue_pcm", queued.append, raising=False)
+    rig.backend.pcm.emit(generation, object())
+    assert not queued
+    assert rig.controller.panel.study_nudge.isHidden()
+    assert rig.controller.subtitles.states == [("interrupted", None)]
+
+
+@pytest.mark.parametrize("segments", [None, [], "invalid", [{}], [{"segment_id": "0"}],
+                                       {"text": " "}, {"segment_id": None}, {"cues": [{"text_offset": 0}]},
+                                       {"utterance_id": "different"}, {"audio_id": 3}])
+def test_malformed_nudge_segments_are_rejected(rig, observation, segments):
+    def transform(result):
+        nudge = result["nudge"]
+        if isinstance(segments, dict):
+            nudge["segments"][0].update(segments)
+        else:
+            nudge["segments"] = segments
+        return result
+
+    observation.transform = transform
+    observation.start()
+    observation.tick(900)
+    assert not rig.speech and rig.controller.panel.study_nudge.isHidden()
+
+
+@pytest.mark.parametrize(("reason", "wait", "next_tick"), [
+    ("warmup", 1200, 2100), ("cooldown", 1350, 2250), ("cooldown", 1, 1800),
+    ("cooldown", 0, 1800), ("cooldown", True, 1800), ("cooldown", "1800", 1800),
+])
+def test_cloud_backoff_never_shortens_local_cooldown(rig, observation, reason, wait, next_tick):
+    observation.transform = lambda result: {**result, "action": "silent", "nudge": None,
+                                             "reason": reason, "next_eligible_in_seconds": wait}
+    observation.start()
+    observation.tick(900)
+    observation.tick(next_tick - 5)
+    assert len(observation.requests) == 1
+    observation.tick(next_tick)
+    assert len(observation.requests) == 2
+    assert not rig.speech
+
+
 def test_voice_disabled_presents_only_temporary_text(rig, observation):
     controller = rig.controller
     controller.prefs.set("voice_enabled", False)
@@ -252,6 +352,19 @@ def test_voice_disabled_presents_only_temporary_text(rig, observation):
     assert not rig.speech and not controller.subtitles.states
     rig.study.end()
     assert label.isHidden() and not label.text()
+
+
+def test_dismissed_text_resumes_normal_sampling_cadence(rig, observation):
+    controller = rig.controller
+    controller.prefs.set("voice_enabled", False)
+    observation.start()
+    observation.tick(900)
+    controller.panel.clear_study_nudge()
+    reads = observation.reads
+    observation.tick(901)
+    assert observation.reads == reads
+    observation.tick(905)
+    assert observation.reads == reads + 1
 
 
 def test_busy_at_first_eligible_tick_defers_request_until_idle(rig, observation):
@@ -269,12 +382,15 @@ def test_switch_off_cancels_queued_voice_before_audio_arrives(rig, observation):
     observation.start()
     observation.tick(900)
     generation, _ = rig.speech[0]
+    observe = rig.backend.study_observation
+    assert observe.focus_seconds > 0
     controller.prefs.set("study_observation_enabled", False)
     rig.backend.audio.emit(generation, "late", 0, NUDGE, b"", False)
     assert not controller.player.active
     assert controller.panel.study_nudge.isHidden()
     assert controller.subtitles.states == [("interrupted", None)]
     assert rig.study.state == "active"
+    assert observe.focus_seconds == 0 and observe._sampled_at is None and not observe.timer.isActive()
 
 
 def test_lock_stops_sampling_and_clears_held_nudge_subtitle(rig, observation, subtitle_server):
@@ -304,6 +420,18 @@ def test_pending_observation_shutdown_is_bounded(rig, observation):
     assert observation.cancelled == 1 and rig.backend.loop.is_closed()
 
 
+@contextmanager
+def local_server(handler):
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        worker.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+            worker.join()
+
+
 def test_observe_transport_aborts_in_progress_http_request(rig, qapp):
     received, disconnected = Event(), Event()
     requests = []
@@ -320,25 +448,106 @@ def test_observe_transport_aborts_in_progress_http_request(rig, qapp):
             except ConnectionResetError:
                 disconnected.set()
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-        worker = Thread(target=server.serve_forever, daemon=True)
-        worker.start()
-        try:
-            rig.backend.set_base(f"http://127.0.0.1:{server.server_port}")
-            request = rig.backend._study_request()
-            data = {"request_nudge": True}
-            task = rig.backend.loop.create_task(request("observe", data, before_send=lambda _: True))
+    with local_server(Handler) as url:
+        rig.backend.set_base(url)
+        request = rig.backend._study_request()
+        data = {"request_nudge": True}
+        task = rig.backend.loop.create_task(request("observe", data, before_send=lambda _: True))
 
-            def arrived():
-                qapp.processEvents()
-                return received.is_set()
+        def arrived():
+            qapp.processEvents()
+            return received.is_set()
 
-            rig.wait_for(arrived)
-            assert requests == [("/desktop/study/observe", "Bearer synthetic", data)]
-            task.cancel()
-            rig.settle()
-            assert task.cancelled()
-            assert disconnected.wait(1)
-        finally:
-            server.shutdown()
-            worker.join()
+        rig.wait_for(arrived)
+        assert requests == [("/desktop/study/observe", "Bearer synthetic", data)]
+        task.cancel()
+        rig.settle()
+        assert task.cancelled()
+        assert disconnected.wait(1)
+
+
+@pytest.fixture
+def observe_http(rig, qapp):
+    @contextmanager
+    def serve(build_response):
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                status, body, declare_size = build_response(payload)
+                self.send_response(status)
+                if declare_size:
+                    self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                try:
+                    self.wfile.write(body)
+                except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+                    pass
+
+        with local_server(Handler) as url:
+            rig.backend.set_base(url)
+            yield rig.backend._study_request()
+
+    def wait_for(condition):
+        def process():
+            qapp.processEvents()
+            return condition()
+
+        rig.wait_for(process)
+
+    return serve, wait_for
+
+
+@pytest.mark.parametrize(("size", "declared"), [(32768, True), (32769, True), (2**20, True), (2**20, False)])
+def test_observe_transport_enforces_response_size(rig, observe_http, size, declared):
+    serve, wait_for = observe_http
+    json_body = b'{"ok":true}'
+    with serve(lambda _: (200, json_body.ljust(size), declared)) as request:
+        task = rig.backend.loop.create_task(request("observe", {}, before_send=lambda _: True))
+        wait_for(task.done)
+        if size <= STUDY_OBSERVE_RESPONSE_LIMIT:
+            assert task.result() == {"ok": True}
+        else:
+            with pytest.raises(ProtocolError, match="^response_too_large$"):
+                task.result()
+
+
+@pytest.mark.parametrize("scenario", ["stale", "disabled", "legacy"])
+def test_observe_server_stop_signals_erase_state_and_stop_sampling(rig, observation, observe_http, monkeypatch, scenario):
+    serve, wait_for = observe_http
+    calls = []
+
+    def response(payload):
+        calls.append(payload)
+        if scenario == "stale":
+            return 409, b'{"ok":false,"error":"stale_session"}', True
+        if scenario == "legacy":
+            return 200, b'{"status":"error","message":"Unsupported operation"}', True
+        result = {"ok": True, "action": "silent", "reason": "disabled", "study_id": payload["study_id"],
+                  "nudge_id": payload["nudge_id"], "next_eligible_in_seconds": None, "nudge": None}
+        return 200, json.dumps(result).encode(), True
+
+    with serve(response) as request:
+        def either(operation, payload, **kwargs):
+            transport = request if operation == "observe" else rig.host
+            return transport(operation, payload, **kwargs)
+
+        monkeypatch.setattr(rig.study, "_new_request", lambda: either)
+        observation.start()
+        observation.tick(900)
+        observe = rig.backend.study_observation
+        wait_for(lambda: not observe.timer.isActive())
+        assert observe.focus_seconds == 0 and observe._sampled_at is None
+        assert rig.study.state == "active" and not rig.speech
+        reads = observation.reads
+        rig.controller.prefs.set("study_observation_enabled", False)
+        rig.controller.prefs.set("study_observation_enabled", True)
+        observation.tick(5000)
+        assert len(calls) == 1 and observation.reads == reads
+        rig.study.end()
+        rig.settle()
+        assert rig.study.start()
+        rig.settle()
+        assert observe.timer.isActive()
+        observation.tick(5900)
+        wait_for(lambda: not observe.timer.isActive())
+        assert len(calls) == 2 and calls[0]["study_id"] != calls[1]["study_id"]
