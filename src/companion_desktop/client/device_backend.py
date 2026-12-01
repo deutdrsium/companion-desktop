@@ -4,7 +4,6 @@ import asyncio
 import json
 import logging
 import sys
-from threading import Thread
 from time import monotonic
 
 from PyQt5.QtCore import QTimer, QUrl, pyqtSignal
@@ -18,13 +17,12 @@ from ..avatar.vts import VTSOutput
 from ..contracts.wire import ProtocolError
 from ..session.client import DesktopSession, HttpTransport
 from .connection import frame_glance_allowed
-from .legacy_backend import LegacyBackend
+from .legacy_backend import LegacyBackend, SCREEN_END_GRACE_SECONDS
 from .shared_media import SharedMedia
 from .study_observation import StudyObservation
 from .study_together import END_TIMEOUT, REQUEST_TIMEOUT, StudyTogether
 
 log = logging.getLogger(__name__)
-SCREEN_END_GRACE_SECONDS = 1.25
 STUDY_OBSERVE_RESPONSE_LIMIT = 32 * 1024
 
 
@@ -432,9 +430,7 @@ class DeviceBackend(LegacyBackend):
         self.study_together.end("shutdown")
         self.session.request_close()
         deadline = monotonic() + SCREEN_END_GRACE_SECONDS
-        worker = Thread(target=self._end_screen, args=(generation,), daemon=True, name="screen-end",
-                        kwargs={"timeout": (SCREEN_END_GRACE_SECONDS, SCREEN_END_GRACE_SECONDS)})
-        worker.start()
+        worker = self._start_screen_end(generation)
         if not self.loop.is_closed():
             for task in self.tasks:
                 task.cancel()

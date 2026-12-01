@@ -21,7 +21,7 @@ from PyQt5.QtWidgets import QApplication
 from urllib3.connection import HTTPConnection
 
 from astrbot_plugin_desktop_access.session import Binding, SessionHost
-from companion_desktop.client import config
+from companion_desktop.client import config, launcher
 from companion_desktop.client.connection import Link
 from companion_desktop.client.controller import Controller
 from companion_desktop.client.device_backend import DeviceBackend
@@ -30,22 +30,28 @@ from companion_desktop.client.subtitle_server import SubtitleServer
 from companion_desktop.contracts.wire import ProtocolError
 from companion_desktop.session.client import DesktopSession, HttpTransport
 from companion_desktop.ui.settings import Prefs
+from companion_desktop.ui.tray import Tray
 
 
-@pytest.mark.parametrize("phase", ["backoff", "in_flight", "screen_connect"])
-def test_quit_during_registration_failure(tmp_path, phase):
+@pytest.mark.parametrize("phase", ["backoff", "in_flight", "screen_connect", "tracked_pid"])
+def test_quit_clears_screen_and_releases_instance(tmp_path, phase):
     mutex = f"DesktopExitTest-{uuid4().hex}"
+    repo = Path(__file__).resolve().parents[1]
+    sources = os.pathsep.join(str(repo / directory) for directory in ("src", "plugins"))
     completed = subprocess.run(
         [sys.executable, __file__, phase, str(tmp_path), mutex],
-        env={**os.environ, "QT_QPA_PLATFORM": "offscreen"},
+        env={**os.environ, "QT_QPA_PLATFORM": "offscreen", "PYTHONPATH": sources},
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         capture_output=True, text=True, timeout=8,
     )
     finished = monotonic()
     assert completed.returncode == 0, completed.stderr
-    quit_started, registrations = json.loads(completed.stdout)
+    quit_started, operations = json.loads(completed.stdout)
     assert finished - quit_started < 2
-    assert registrations == (3 if phase == "in_flight" else 2)
+    if phase == "tracked_pid":
+        assert operations[0] == "register" and operations.count("disconnect") == 1
+    else:
+        assert operations == ["register"] * (3 if phase == "in_flight" else 2)
     instance = SingleInstance(mutex)
     try:
         assert instance.ok
@@ -149,26 +155,42 @@ def test_late_session_request_cannot_replace_restarted_client(delayed_operation)
 
 
 def run_client(phase, folder, mutex):
-    registrations = []
+    operations = []
+    screen_actions = []
     stalled = Event()
+    screen_open = Event()
     screen_end = Event()
     release = Event()
+    host = SessionHost()
+    binding = Binding("device-demo", "binding-demo", frozenset({"speak"}))
+    host_lock = Lock()
 
     def dispatch(handler, body):
         if handler.path == "/session":
-            registrations.append(body["operation"])
-            if phase == "in_flight" and len(registrations) == 3:
+            operation = body["operation"]
+            operations.append(operation)
+            if phase == "tracked_pid":
+                with host_lock:
+                    result = host.handle(binding, operation, body["payload"])
+                handler.respond(result)
+                return
+            if phase == "in_flight" and len(operations) == 3:
                 stalled.set()
                 release.wait(15)
                 return
             handler.send_error(500)
             return
-        if handler.path == "/screen" and body["action"] == "end":
-            assert not link.closed
-            screen_end.set()
-            if phase != "screen_connect":
-                release.wait(15)
-                return
+        if handler.path == "/screen":
+            action = body["action"]
+            screen_actions.append(action)
+            if action == "open":
+                screen_open.set()
+            if action == "end":
+                assert not link.closed
+                screen_end.set()
+                if phase in {"backoff", "in_flight"}:
+                    release.wait(15)
+                    return
         handler.respond({})
 
     connect = HTTPConnection._new_conn
@@ -179,10 +201,10 @@ def run_client(phase, folder, mutex):
             assert not link.closed
         return connect(connection)
 
-    quit_started = backend = link = None
+    quit_started = backend = link = controller = None
 
     def begin(launch, cfg, character):
-        nonlocal backend, link
+        nonlocal backend, link, controller
         if sys.platform == "win32":
             contender = SingleInstance(mutex)
             try:
@@ -200,19 +222,26 @@ def run_client(phase, folder, mutex):
         controller = Controller(character, cfg["title"], prefs, backend, link=link,
                                 subtitles=launch.subtitles, device=True)
         launch.controller = controller
+        if phase == "tracked_pid":
+            controller.attach_tray(Tray(character, cfg["title"], controller.state))
+            controller.tray.icon.show()
+            controller.panel.show()
 
         def quit_when_ready():
             nonlocal quit_started
             connection = backend.session.connection
-            ready = stalled.is_set() if phase == "in_flight" else (
-                connection["state"] == "reconnecting" and connection["attempt"] == 2
-            )
+            if phase == "tracked_pid":
+                ready = screen_open.is_set() and connection["state"] == "connected"
+            elif phase == "in_flight":
+                ready = stalled.is_set()
+            else:
+                ready = connection["state"] == "reconnecting" and connection["attempt"] == 2
             if ready:
                 timer.stop()
                 quit_started = monotonic()
                 if phase == "backoff":
                     app.quit()
-                else:
+                elif phase != "tracked_pid":
                     controller.quit()
 
         timer = QTimer(launch)
@@ -223,15 +252,23 @@ def run_client(phase, folder, mutex):
     cfg = {**config.DEFAULTS, "server": {"api_path": ""}, "avatar": {},
            "account": {"username": "demo", "session_id": "demo"}, "title": "Desktop Exit Test",
            "data_dir": str(folder), "instance_mutex": mutex}
+    args = ["--no-helpers"]
+    if phase == "tracked_pid":
+        args.extend(["--exit-with-pid", "123"])
     with (loopback(dispatch) as base, patch.object(Launch, "begin", begin),
           patch.object(config, "load", return_value=cfg),
+          patch.object(launcher, "pid_alive", side_effect=lambda pid: pid == 123 and quit_started is None),
           patch.object(QApplication, "setAttribute"),
           patch.object(HTTPConnection, "_new_conn", delayed_connect)):
         try:
-            assert main(["--no-helpers"]) == 0
+            assert main(args) == 0
             assert backend.closed and backend.loop.is_closed()
             assert backend.session.connection["state"] == "closed"
             assert screen_end.is_set() and link.closed
+            if phase == "tracked_pid":
+                assert screen_actions == ["open", "end"]
+                assert host.current_session(binding.device_id) is None
+                assert controller.quitting and not controller.tray.icon.isVisible()
             reopened = SingleInstance(mutex)
             try:
                 assert reopened.ok
@@ -240,8 +277,7 @@ def run_client(phase, folder, mutex):
         finally:
             release.set()
         assert quit_started is not None
-        assert set(registrations) == {"register"}
-        print(json.dumps([quit_started, len(registrations)]), flush=True)
+        print(json.dumps([quit_started, operations]), flush=True)
 
 
 if __name__ == "__main__":

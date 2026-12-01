@@ -226,6 +226,26 @@ def test_consent_declined_keeps_switch_off(ctl):
     c.panel.hide()
 
 
+def test_vts_exit_does_not_stop_idle_observation(ctl):
+    ctl.backend.screen_result.emit(ctl.obs_gen, {"state": "enabled"})
+    with patch("companion_desktop.client.controller.desktop_locked", return_value=False), \
+            patch("companion_desktop.client.controller.vts_running", return_value=False) as running:
+        ctl._guard()
+    running.assert_not_called()
+    assert not ctl.server_enabled and not ctl.guard.isActive()
+    assert ctl.backend.screens == [(0, "open")]
+
+
+def test_vts_exit_stops_active_observation(ctl):
+    ctl.prefs.set("consent_periodic", True)
+    ctl.set_periodic(True)
+    with patch("companion_desktop.client.controller.desktop_locked", return_value=False), \
+            patch("companion_desktop.client.controller.vts_running", return_value=False):
+        ctl._guard()
+    assert not ctl.periodic
+    assert [action for _, action in ctl.backend.screens] == ["open", "start", "stop"]
+
+
 def test_look_now_is_one_shot(ctl):
     c = ctl
     c.look_now()
