@@ -440,19 +440,23 @@ class SystemMedia(QObject):
                 if isinstance(stamp, datetime) and stamp.year > 1970:
                     stamp = stamp if stamp.tzinfo is not None else stamp.replace(tzinfo=timezone.utc)
                     age = (datetime.now(timezone.utc) - stamp).total_seconds()
-                else:
+                if age is None or age < 0:
                     stamp = None
                 timeline_key = key, position, status, stamp
                 previous = self._timeline_anchor
                 if previous is None or previous[0] != timeline_key:
-                    use_stamp = age is not None and age >= 0 and (previous is None or previous[0][-1] != stamp)
-                    self._timeline_anchor = timeline_key, sampled_at, use_stamp
-                _, anchored_at, use_stamp = self._timeline_anchor
+                    use_stamp = stamp is not None and (previous is None or previous[0][-1] != stamp)
+                    self._timeline_anchor = timeline_key, use_stamp, position, sampled_at, rate
+                _, use_stamp, anchored_position, anchored_at, anchored_rate = self._timeline_anchor
                 if status == "PLAYING":
-                    elapsed = age if use_stamp and age >= 0 else sampled_at - anchored_at
-                    position = max(0, position + int(1000 * elapsed * rate))
+                    elapsed = age if use_stamp else sampled_at - anchored_at
+                    active_rate = rate if use_stamp else anchored_rate
+                    position = max(0, anchored_position + 1000 * elapsed * active_rate)
                 if duration is not None:
                     position = min(position, duration)
+                if status == "PLAYING" and not use_stamp and rate != anchored_rate:
+                    self._timeline_anchor = timeline_key, False, position, sampled_at, rate
+                position = int(position)
         if timeline_key is None:
             self._timeline_anchor = None
         artist = wire_text(raw_artist, 120)

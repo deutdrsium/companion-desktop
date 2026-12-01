@@ -52,7 +52,7 @@ class SharedMedia(QObject):
         self._system_token = None
         self._system_serial = 0
         self._system_pending = False
-        self._system_stale_since = None
+        self._system_read_at = None
         self._sources = ()
         self._poll_task = self._sync_task = self._comment_task = None
         self._timer = QTimer(self, interval=150)
@@ -228,7 +228,7 @@ class SharedMedia(QObject):
         self._desired_id = self._item = None
         self._seek_until = 0
         self._system_pending = False
-        self._system_stale_since = None
+        self._system_read_at = None
         self._timer.stop()
         self._system.unwatch()
         self.interrupt_reaction()
@@ -402,6 +402,7 @@ class SharedMedia(QObject):
         if self._source == "local_player":
             self._read_local()
         else:
+            self._expire_system_readback()
             self._poll_system(discover=False)
         if self._speech is not None and not self._system_pending and not self._valid(*self._speech[1:]):
             self.interrupt_reaction()
@@ -425,6 +426,12 @@ class SharedMedia(QObject):
     def _poll_system(self, *, discover):
         if self._poll_task is None or self._poll_task.done():
             self._poll_task = self.loop.create_task(self._read_system(discover=discover))
+
+    def _expire_system_readback(self):
+        if self._system_read_at is not None and self.clock() - self._system_read_at >= SYSTEM_READ_GRACE_SECONDS:
+            self._system_read_at = None
+            self._system_pending = True
+            self._observe(None)
 
     async def _read_system(self, *, discover=False):
         async with self._system_lock:
@@ -451,16 +458,12 @@ class SharedMedia(QObject):
             return
         if unavailable:
             self._system_pending = True
-            now = self.clock()
-            if self._system_stale_since is None:
-                self._system_stale_since = now
-            elif now - self._system_stale_since >= SYSTEM_READ_GRACE_SECONDS:
-                self._observe(None)
+            self._expire_system_readback()
         elif item is None:
             self.stop()
             self.error.emit("system_media_unavailable")
         else:
-            self._system_stale_since = None
+            self._system_read_at = self.clock()
             self._system_pending = False
             self._observe(item)
 

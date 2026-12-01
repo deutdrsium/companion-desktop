@@ -374,6 +374,70 @@ def test_system_read_failure_recovers_or_clears_stale_card_and_lost_session(
     asyncio.run(run())
 
 
+def test_system_timeline_events_cannot_extend_stale_readback(qapp, prefs, monkeypatch):
+    from test_together import cleanup, make
+
+    async def run():
+        release_timeout = asyncio.Event()
+
+        class System(SystemSource):
+            async def snapshot(self, token):
+                if self.item is False:
+                    await release_timeout.wait()
+                    release_timeout.clear()
+                    raise TimeoutError()
+                return self.item
+
+        monkeypatch.setattr(shared_media, "SystemMedia", System)
+        host = MediaHost()
+        now = [0]
+        media = shared_media.SharedMedia(asyncio.get_running_loop(), host, lambda: REF, clock=lambda: now[0])
+        together, panel, _ = make(prefs, media)
+        panel.show()
+        try:
+            await media._read_system(discover=True)
+            source = media._system
+            source.item = MediaItem("track", "First", "playing", 20_000, 120_000)
+            assert together.begin({"kind": "music", "source": "system_media", "system_id": "choice"})
+            await settle()
+            first_id = host.state["media_id"]
+            assert first_id is not None
+            source.item = False
+            media._system_event("choice", "timeline")
+            await settle()
+            for elapsed in (0.5, 1.0):
+                now[0] = elapsed
+                assert not media._poll_task.done()
+                media._system_event("choice", "timeline")
+                release_timeout.set()
+                await settle()
+                media._tick()
+                await settle()
+                assert together.card.time.text() == "0:20 / 2:00" and host.state["media_id"] == first_id
+
+            now[0] = 1.5
+            assert not media._poll_task.done()
+            media._system_event("choice", "timeline")
+            media._tick()
+            await settle()
+            assert media.current_item is None and host.state["media_id"] is None
+            assert together.card.title.full == "正在准备…" and not together.card.time.text()
+            assert [operation for operation, _ in host.calls].count("stop") == 1
+
+            release_timeout.set()
+            await settle()
+            source.item = None
+            await media._read_system()
+            await settle()
+            assert not media.active and not together.active
+            assert [operation for operation, _ in host.calls].count("stop") == 1
+        finally:
+            await media.close()
+            cleanup(panel)
+
+    asyncio.run(run())
+
+
 def test_reconcile_heartbeat_track_change_and_permission_revocation(qapp, monkeypatch):
     monkeypatch.setattr(shared_media, "LocalPlayer", LocalSource)
 
@@ -899,6 +963,48 @@ def test_system_invalid_timestamps_advance_and_reanchor(monkeypatch, timestamp):
     assert source.readback("selection", props).position_ms == 6_000
     now[0] += 120
     assert source.readback("selection", props).position_ms == 120_000
+
+
+def test_system_fallback_rate_change_keeps_elapsed_progress(monkeypatch):
+    now = [100]
+    monkeypatch.setattr(media_sources, "monotonic", lambda: now[0])
+    timeline = SimpleNamespace(start_time=timedelta(), end_time=timedelta(minutes=2),
+                               position=timedelta(seconds=20))
+    info = SimpleNamespace(playback_status=SimpleNamespace(name="PLAYING"), playback_rate=1)
+    source = SystemMedia()
+    source.sessions["selection"] = SimpleNamespace(get_playback_info=lambda: info,
+                                                  get_timeline_properties=lambda: timeline)
+    props = SimpleNamespace(title="First", artist="", track_number=1)
+
+    assert source.readback("selection", props).position_ms == 20_000
+    now[0] += 10
+    assert source.readback("selection", props).position_ms == 30_000
+    info.playback_rate = 0.5
+    assert source.readback("selection", props).position_ms == 30_000
+    now[0] += 4
+    assert source.readback("selection", props).position_ms == 32_000
+
+
+def test_system_fallback_ignores_changing_future_timestamps(monkeypatch):
+    now = [100]
+    monkeypatch.setattr(media_sources, "monotonic", lambda: now[0])
+    timeline = SimpleNamespace(start_time=timedelta(), end_time=timedelta(minutes=2),
+                               position=timedelta(seconds=20),
+                               last_updated_time=datetime.now(timezone.utc) + timedelta(days=1))
+    info = SimpleNamespace(playback_status=SimpleNamespace(name="PLAYING"), playback_rate=1.5)
+    source = SystemMedia()
+    source.sessions["selection"] = SimpleNamespace(get_playback_info=lambda: info,
+                                                  get_timeline_properties=lambda: timeline)
+    props = SimpleNamespace(title="First", artist="", track_number=1)
+
+    first = source.readback("selection", props)
+    assert first.position_ms == 20_000
+    for elapsed in range(1, 5):
+        now[0] += 1
+        timeline.last_updated_time += timedelta(seconds=1)
+        item = source.readback("selection", props)
+        assert item.timeline_key == first.timeline_key
+        assert item.position_ms == 20_000 + 1_500 * elapsed
 
 
 def test_system_valid_timestamp_and_unchanged_timestamp_after_seek(monkeypatch):
