@@ -1,6 +1,7 @@
 """Consented media sessions and local reaction scheduling."""
 
 import asyncio
+import logging
 from math import isfinite
 from threading import Event, Lock
 from time import monotonic, time
@@ -14,17 +15,20 @@ from .media_sources import LocalPlayer, SystemMedia, TimedText, wire_text
 
 
 SYNC_SECONDS = 60
+SYNC_OPERATIONS = {"start", "update", "stop"}
 TRACK_GAP_SECONDS = 4
 MIN_GAP_MS = 1800
 MOVIE_SUBTITLE_GAP_MS = 3000
 MOVIE_MIN_PEAK = 0.65
 MOVIE_PEAK_SECONDS = 12
 SYSTEM_TIMELINE_DRIFT_MS = 150
+SYSTEM_READ_GRACE_SECONDS = 1.5
 GLANCE_MIN_SECONDS = 180
 GLANCE_AVERAGE_SECONDS = 600
 GLANCE_MAX_AGE = 2
 SESSION_ERRORS = {"unauthorized", "stale_session", "disabled", "unsupported_protocol"}
 RETRY_ERRORS = {"connection_lost", "stale_media", "stale_revision", "invalid_response"}
+log = logging.getLogger(__name__)
 
 
 class SharedMedia(QObject):
@@ -48,6 +52,7 @@ class SharedMedia(QObject):
         self._system_token = None
         self._system_serial = 0
         self._system_pending = False
+        self._system_stale_since = None
         self._sources = ()
         self._poll_task = self._sync_task = self._comment_task = None
         self._timer = QTimer(self, interval=150)
@@ -84,6 +89,7 @@ class SharedMedia(QObject):
         if self._local_player is None:
             self._local_player = LocalPlayer(self)
             self._local_player.changed.connect(self._read_local)
+            self._local_player.failed.connect(self._local_failed)
             self._local_player.frame_sampled.connect(self._sample_glance)
         return self._local_player
 
@@ -121,7 +127,11 @@ class SharedMedia(QObject):
         finally:
             self._loading_local = False
             self._update_frame_sampling()
+        if self.local_player.load_error:
+            self._local_failed(self.local_player.load_error)
+            return False
         self._read_local()
+        return True
 
     def set_timed_text(self, path=None):
         self._timeline = TimedText.load(path) if path else None
@@ -147,8 +157,11 @@ class SharedMedia(QObject):
         if self._armed:
             return
         if self._local_player is not None:
-            self._local_player.deleteLater()
-            self._local_player = None
+            player, self._local_player = self._local_player, None
+            player.changed.disconnect(self._read_local)
+            player.failed.disconnect(self._local_failed)
+            player.frame_sampled.disconnect(self._sample_glance)
+            player.deleteLater()
         if self._poll_task is not None:
             self._poll_task.cancel()
             self._poll_task = None
@@ -177,7 +190,10 @@ class SharedMedia(QObject):
         if ref is None:
             self.error.emit("unauthorized")
             return False
-        if ((source == "local_player" and self.local_player.snapshot() is None)
+        if source == "local_player" and self.local_player.load_error:
+            self._local_failed(self.local_player.load_error)
+            return False
+        if ((source == "local_player" and not self.local_player.loading and self.local_player.snapshot() is None)
                 or (source == "system_media" and self._system_token not in {item["id"] for item in self._sources})):
             self.error.emit("no_media")
             return False
@@ -212,6 +228,7 @@ class SharedMedia(QObject):
         self._desired_id = self._item = None
         self._seek_until = 0
         self._system_pending = False
+        self._system_stale_since = None
         self._timer.stop()
         self._system.unwatch()
         self.interrupt_reaction()
@@ -397,7 +414,13 @@ class SharedMedia(QObject):
                     return
                 self._seek_until = 0
                 self._dirty = True
-            self._observe(self.local_player.snapshot())
+            self._observe(None if self.local_player.loading else self.local_player.snapshot())
+
+    def _local_failed(self, reason):
+        if self._loading_local or (self._armed and self._source != "local_player"):
+            return
+        self.stop()
+        self.error.emit(reason)
 
     def _poll_system(self, *, discover):
         if self._poll_task is None or self._poll_task.done():
@@ -408,25 +431,38 @@ class SharedMedia(QObject):
             await self._read_system_locked(discover)
 
     async def _read_system_locked(self, discover):
-        ref, token = self._ref, self._system_token
-        try:
-            if discover:
+        if discover:
+            try:
                 found = await self._system.discover()
                 self._sources = tuple({**item, "source": "system_media"} for item in found)
                 self.sources_changed.emit(self.sources)
-            if self._armed and self._source == "system_media":
-                serial = self._system_serial
-                item = await self._system.snapshot(token)
-                if (self._armed and ref == self._ref and token == self._system_token
-                        and serial == self._system_serial):
-                    self._system_pending = False
-                    self._observe(item)
-        except (ImportError, OSError, RuntimeError, TimeoutError):
-            if discover:
+            except (ImportError, OSError, RuntimeError, TimeoutError):
                 self.error.emit("system_media_unavailable")
-            elif self._armed and ref == self._ref and token == self._system_token:
-                self._system_pending = False
+        if not self._armed or self._source != "system_media":
+            return
+        ref, token, serial = self._ref, self._system_token, self._system_serial
+        unavailable = False
+        try:
+            item = await self._system.snapshot(token)
+        except (ImportError, OSError, RuntimeError, TimeoutError):
+            unavailable, item = True, None
+        if (not self._armed or self._source != "system_media" or ref != self._ref
+                or token != self._system_token or serial != self._system_serial):
+            return
+        if unavailable:
+            self._system_pending = True
+            now = self.clock()
+            if self._system_stale_since is None:
+                self._system_stale_since = now
+            elif now - self._system_stale_since >= SYSTEM_READ_GRACE_SECONDS:
                 self._observe(None)
+        elif item is None:
+            self.stop()
+            self.error.emit("system_media_unavailable")
+        else:
+            self._system_stale_since = None
+            self._system_pending = False
+            self._observe(item)
 
     def _system_event(self, token, kind):
         if not self._armed or self._source != "system_media" or self._system_token != token:
@@ -686,19 +722,13 @@ class SharedMedia(QObject):
             if operation != "status":
                 self._seq += 1
                 payload["seq"] = self._seq
-            data = await self._send(operation, ref, payload)
-            if ref != self._ref or ref != self._granted_session():
+            state = await self._sync_ack(operation, ref, payload)
+            if state is None:
                 return
-            state = self._response_state(data)
             remote = state["media_id"]
             if operation == "status":
-                if remote is not None and remote != self._remote_id:
-                    raise ProtocolError("busy")
                 self._seq = max(self._seq, state["seq"])
                 self._uncertain = False
-            elif (state["seq"] != self._seq
-                  or remote != (payload["media_id"] if operation != "stop" else None)):
-                raise ProtocolError("invalid_response")
             self._remote_id = remote
             if operation in {"start", "update"}:
                 self._sync_at = self.clock() + SYNC_SECONDS
@@ -718,6 +748,30 @@ class SharedMedia(QObject):
                 self._pending = None
                 self._comment_task = self.loop.create_task(
                     self._comment(ref, remote, self._seq, *pending, peak_at=peak_at))
+
+    async def _sync_ack(self, operation, ref, payload):
+        try:
+            data = await self._send(operation, ref, payload)
+            if ref != self._ref or ref != self._granted_session():
+                return None
+            state = self._response_state(data)
+            remote = state["media_id"]
+            if operation == "status":
+                if remote is not None and remote != self._remote_id:
+                    raise ProtocolError("busy")
+            elif state["seq"] != payload["seq"] or remote != (None if operation == "stop" else payload["media_id"]):
+                raise ProtocolError("invalid_response")
+        except (ProtocolError, ConnectionError, TimeoutError) as exc:
+            if operation in SYNC_OPERATIONS:
+                reason = str(exc)
+                if reason not in SESSION_ERRORS | RETRY_ERRORS | {"busy"}:
+                    reason = ("protocol_error" if isinstance(exc, ProtocolError) else
+                              "timeout" if isinstance(exc, TimeoutError) else "connection_lost")
+                log.info("shared_media operation=%s seq=%d error=%s", operation, payload["seq"], reason)
+            raise
+        if operation in SYNC_OPERATIONS:
+            log.info("shared_media operation=%s seq=%d ack=ok", operation, payload["seq"])
+        return state
 
     async def _send_glance(self, media_id, seq, epoch, reason, frame, at):
         task = asyncio.current_task()

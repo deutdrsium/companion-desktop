@@ -31,6 +31,8 @@ TEXT_FILTER = "字幕或歌词 (*.srt *.lrc)"
 ERRORS = {
     "unauthorized": "当前设备未获得对话授权，会话已结束。",
     "no_media": "请先选择播放内容。",
+    "local_playback_failed": "无法播放此文件，格式不受支持或文件已损坏；可改用「系统播放器」播放。",
+    "local_load_timeout": "文件加载超时，请重试或改用「系统播放器」播放。",
     "system_media_unavailable": "未能读取系统当前播放状态。",
     "disabled": "服务端尚未启用一起听/看功能。",
     "stale_session": "桌面会话已变更，当前会话已结束。",
@@ -200,6 +202,7 @@ class NowPlayingCard(Card):
         self.compact_time.setText("")
         self.line.hide()
         self._controls(source, None)
+        self.setAccessibleDescription("正在准备…")
 
     def set_item(self, item, line=None):
         kind, source = item.get("kind") or "music", item.get("source") or self.source
@@ -282,7 +285,7 @@ class TogetherPicker(Layer):
         self.kind = Segmented(["一起听 · 音乐", "一起看 · 电影"])
         self.kind.select(0)
         self.source = Segmented(["桌面播放器", "系统播放器"])
-        self.source.picked.connect(lambda _i: self._render())
+        self.source.picked.connect(self._source_changed)
         self.kind.picked.connect(lambda _i: self._render())
         fv.addWidget(self.kind, 0, Qt.AlignLeft)
         fv.addWidget(self.source, 0, Qt.AlignLeft)
@@ -328,6 +331,7 @@ class TogetherPicker(Layer):
         v.addWidget(self.form)
         self.error = label("", "caption", theme.ERROR_FG, wrap=True)
         self.error.hide()
+        self.closed.connect(lambda: self.set_error(None))
         v.addWidget(self.error)
         self.privacy = label(together_privacy(False), "caption", "ink3", wrap=True)
         v.addWidget(self.privacy)
@@ -354,6 +358,10 @@ class TogetherPicker(Layer):
 
     def set_source(self, source):
         self.source.select(SOURCES.index(source) if source in SOURCES else 0)
+        self._source_changed()
+
+    def _source_changed(self, _index=None):
+        self.set_error(None)
         self._render()
 
     def set_sources(self, sources):
@@ -447,10 +455,6 @@ class TogetherPicker(Layer):
             self.start.emit(self.values())
 
     # ------------------------------------------------------------ layer
-    def open(self):
-        self.set_error(None)
-        super().open()
-
     def place(self):
         self.card.adjustSize()
         x = max(12, self.width() - self.card.width() - 12)
@@ -578,9 +582,12 @@ class Together(QObject):
             self._reason()
             return False
         m, kind, source = self.media, choice["kind"], choice["source"]
+        self.picker.set_error(None)
         try:
             if source == "local_player":
-                m.load_local(choice["path"], choice.get("timed_text"))
+                if not m.load_local(choice["path"], choice.get("timed_text")):
+                    m.release_idle_sources()
+                    return False
             else:
                 m.select_system(choice["system_id"])
                 if choice.get("timed_text"):
@@ -606,12 +613,12 @@ class Together(QObject):
         self.card.preparing(kind, source, label_text)
         self.card.set_collapsed(kind == "movie")
         self.picker.close_layer()
+        self._sync()
         if source == "local_player":
             if kind == "movie" and self.video_window is not None:
                 self._open_video(choice["path"])
             m.local_player.player.play()
-        self._sync()
-        return True
+        return self.active
 
     def _open_video(self, path):
         try:
@@ -625,6 +632,7 @@ class Together(QObject):
 
     def end(self, from_video=False):
         """End sharing. The desktop player is ours, so it stops too; other apps keep playing."""
+        self.picker.set_error(None)
         self._close_video(from_video)
         if self.media is not None:
             self.media.stop()
@@ -708,8 +716,11 @@ class Together(QObject):
 
     def _item(self, item):
         self._sync()
-        if item is not None and self.active:
-            self.card.set_item(item, self.media.current_line)
+        if self.active:
+            if item is None:
+                self.card.preparing(self.kind, self.source, self.card.source_label.text())
+            else:
+                self.card.set_item(item, self.media.current_line)
 
     def _reaction(self, event):
         rid = event.get("reaction_id")
@@ -731,7 +742,11 @@ class Together(QObject):
 
     def _error(self, reason):
         text = ERRORS.get(reason, "一起听/看发生异常，会话已结束。")
-        if self.picker.isVisible():
+        if reason in {"local_playback_failed", "local_load_timeout"}:
+            if self.picker.isHidden():
+                self.picker.open()
+            self.picker.set_error(text)
+        elif self.picker.isVisible():
             self.picker.set_error(text)
         else:
             self.panel.flash("offline" if not self.media.active else "interrupted", text)

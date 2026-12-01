@@ -7,10 +7,35 @@ from unittest.mock import Mock
 import pytest
 from PyQt5.QtWidgets import QApplication
 
-from companion_desktop.client import config, connection
+from companion_desktop.client import config, connection, launcher
 from companion_desktop.client.launcher import Launch, WindowsProcess, parse_args, posix_pid_alive
 from companion_desktop.ui.paint import Character
 from companion_desktop.ui.tray import Tray
+
+
+@pytest.mark.parametrize(("platform", "override", "expected"), [
+    ("win32", None, "windowsmediafoundation"),
+    ("win32", "directshow", "directshow"),
+    ("linux", None, None),
+])
+def test_launcher_sets_multimedia_backend_before_qapplication(monkeypatch, platform, override, expected):
+    variable = "QT_MULTIMEDIA_PREFERRED_PLUGINS"
+    monkeypatch.delenv(variable, raising=False)
+    if override is not None:
+        monkeypatch.setenv(variable, override)
+    monkeypatch.setattr(launcher.sys, "platform", platform)
+    monkeypatch.setattr(launcher, "QGuiApplication", Mock())
+
+    class ApplicationCreated(Exception):
+        pass
+
+    def create(_):
+        assert launcher.os.environ.get(variable) == expected
+        raise ApplicationCreated
+
+    monkeypatch.setattr(launcher, "QApplication", Mock(side_effect=create))
+    with pytest.raises(ApplicationCreated):
+        launcher.main([])
 
 
 def test_exit_with_pid_is_optional():
