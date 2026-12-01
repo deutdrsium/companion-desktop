@@ -1,15 +1,16 @@
 """Entry point: launch card first, connect in a worker thread, then the panel.
 
-    python -m companion_desktop [--config PATH] [--steam-autostart] [--no-helpers]
+    python -m companion_desktop [--config PATH] [--steam-autostart] [--no-helpers] [--exit-with-pid PID]
 """
 
 import argparse
 import logging
 from logging.handlers import RotatingFileHandler
+import os
 import sys
 import threading
 
-from PyQt5.QtCore import QObject, Qt, QUrl, pyqtSignal
+from PyQt5.QtCore import QObject, Qt, QTimer, QUrl, pyqtSignal
 from PyQt5.QtGui import QDesktopServices, QGuiApplication
 from PyQt5.QtWidgets import QApplication, QMessageBox
 
@@ -24,6 +25,7 @@ from .connection import Link, TunnelError
 from .legacy_backend import LegacyBackend, probe
 
 log = logging.getLogger("companion_desktop")
+PID_CHECK_INTERVAL_MS = 75
 
 
 def setup_logging(folder):
@@ -57,6 +59,49 @@ class SingleInstance:
             self.handle = None
 
 
+def posix_pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, OverflowError):
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+class WindowsProcess:
+    def __init__(self, pid):
+        self.handle = None
+        import ctypes
+        from ctypes import wintypes
+
+        self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        self.kernel.OpenProcess.restype = wintypes.HANDLE
+        self.kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        self.kernel.WaitForSingleObject.restype = wintypes.DWORD
+        self.kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        self.kernel.CloseHandle.restype = wintypes.BOOL
+        query_limited_information, synchronize = 0x1000, 0x100000
+        invalid_parameter = 87
+        self.handle = self.kernel.OpenProcess(query_limited_information | synchronize, False, pid)
+        self._unknown = not self.handle and ctypes.get_last_error() != invalid_parameter
+
+    def is_alive(self):
+        if not self.handle:
+            return self._unknown
+        wait_object_0 = 0
+        return self.kernel.WaitForSingleObject(self.handle, 0) != wait_object_0
+
+    def close(self):
+        if self.handle:
+            self.kernel.CloseHandle(self.handle)
+            self.handle = None
+
+    def __del__(self):
+        self.close()
+
+
 def explain(error):
     """Plain-language launch failure: (step, title, detail)."""
     if isinstance(error, config_mod.ConfigError):
@@ -76,7 +121,7 @@ class Launch(QObject):
     failed = pyqtSignal(object)
     step = pyqtSignal(int)
 
-    def __init__(self, args):
+    def __init__(self, args, *, pid_probe=None):
         super().__init__()
         self.args = args
         self.cfg = None
@@ -85,9 +130,49 @@ class Launch(QObject):
         self.link = None
         self.subtitles = None
         self._key = None
+        self.pid_probe = pid_probe
+        self._pid_process = None
+        self.pid_timer = None
         self.connected.connect(self._connected)
         self.failed.connect(self._failed)
         self.step.connect(lambda i: self.card.set_step(i))
+
+    def start_watchdog(self):
+        pid = self.args.exit_with_pid
+        if pid is None:
+            return True
+        if self.pid_probe is None and sys.platform == "win32":
+            self._pid_process = WindowsProcess(pid)
+        if not self._exit_pid_alive():
+            self.stop_watchdog()
+            return False
+        self.pid_timer = QTimer(self, interval=PID_CHECK_INTERVAL_MS, timerType=Qt.PreciseTimer)
+        self.pid_timer.timeout.connect(self._check_exit_pid)
+        self.pid_timer.start()
+        return True
+
+    def _exit_pid_alive(self):
+        if self.pid_probe is not None:
+            return self.pid_probe(self.args.exit_with_pid)
+        if self._pid_process is not None:
+            return self._pid_process.is_alive()
+        return posix_pid_alive(self.args.exit_with_pid)
+
+    def stop_watchdog(self):
+        if self.pid_timer is not None:
+            self.pid_timer.stop()
+        if self._pid_process is not None:
+            self._pid_process.close()
+            self._pid_process = None
+
+    def _check_exit_pid(self):
+        if self._exit_pid_alive():
+            return
+        self.stop_watchdog()
+        if self.controller is None:
+            QApplication.instance().quit()
+        else:
+            self.controller.quit()
 
     def begin(self, cfg, character):
         self.cfg, self.character = cfg, character
@@ -132,10 +217,12 @@ class Launch(QObject):
                         log.exception("helpers failed")
                 self.step.emit(1)
                 base, process = link.start_blocking()
-                self.connected.emit(base, process)
+                if not link.closed:
+                    self.connected.emit(base, process)
             except Exception as error:
-                log.warning("launch failed: %s", type(error).__name__)
-                self.failed.emit(error)
+                if not link.closed:
+                    log.warning("launch failed: %s", type(error).__name__)
+                    self.failed.emit(error)
         threading.Thread(target=work, daemon=True, name="launch").start()
 
     def _failed(self, error):
@@ -209,20 +296,39 @@ class Launch(QObject):
         self.card.hide()
 
     def shutdown(self):
+        self.stop_watchdog()
         if self.controller is not None and not self.controller.quitting:
             self.controller.quit()
         if self.link is not None:
             self.link.close()
         if self.subtitles is not None:
             self.subtitles.close()
+        if self.card is not None:
+            self.card.close()
 
 
-def main(argv=None):
+def positive_pid(value):
+    if value.isascii() and value.isdecimal():
+        digits = value.lstrip("0")
+        if 0 < len(digits) <= 10:
+            pid = int(digits)
+            if pid <= 0xFFFFFFFF:
+                return pid
+    raise argparse.ArgumentTypeError("PID must be an ASCII decimal integer from 1 to 4294967295")
+
+
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(prog="companion_desktop")
     parser.add_argument("--config")
     parser.add_argument("--steam-autostart", action="store_true")
     parser.add_argument("--no-helpers", action="store_true", help="do not start the configured helpers")
-    args = parser.parse_args(argv)
+    parser.add_argument("--exit-with-pid", type=positive_pid, metavar="PID",
+                        help="quit when the given process exits")
+    return parser.parse_args(argv)
+
+
+def main(argv=None, *, pid_probe=None):
+    args = parse_args(argv)
     QGuiApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
@@ -242,16 +348,18 @@ def main(argv=None):
     character = Character.from_config(cfg["character"])
     lock = SingleInstance(cfg["instance_mutex"])
     if not lock.ok:
-        if not args.steam_autostart:
+        if not args.steam_autostart and args.exit_with_pid is None:
             QMessageBox.information(None, cfg["title"], f"{cfg['title']}已在运行中，可在系统托盘中查看。")
         return 0
     if early_error is None:
         setup_logging(config_mod.data_dir(cfg) / "logs")
-    launch = Launch(args)
+    launch = Launch(args, pid_probe=pid_probe)
     try:
+        if not launch.start_watchdog():
+            return 0
         if early_error is not None:
             launch.cfg, launch.character = cfg, character
-            launch.card = LaunchCard(character, cfg["title"])
+            launch.card = LaunchCard(character, cfg["title"], quiet=args.steam_autostart)
             launch.card.retry.connect(launch.retry)
             launch.card.quit.connect(app.quit)
             launch.card.center_on_screen()

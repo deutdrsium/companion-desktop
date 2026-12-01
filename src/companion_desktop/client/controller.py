@@ -1124,6 +1124,8 @@ class Controller(QObject):
             return
         state = result.get("state") if isinstance(result, dict) else "error"
         if state == "enabled":
+            if not (self.periodic or self.one_shot_pending):
+                return
             self.server_enabled = True
             if self.periodic:
                 self.obs_timer.start()
@@ -1163,7 +1165,7 @@ class Controller(QObject):
         self.obs_timer.stop()
         self.one_shot_stop.stop()
         self.guard.stop()
-        if was:
+        if was and not self.quitting:
             self.obs_gen += 1
             self.backend.screen(self.obs_gen, "stop")
         self.server_enabled = False

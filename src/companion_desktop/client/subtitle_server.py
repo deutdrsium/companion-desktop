@@ -78,7 +78,7 @@ class SubtitleServer:
         self.port = self.server.server_address[1]
         self.item_url = f"http://{HOST}:{self.port}/{token}/"
         self.state_url = self.item_url + "state"
-        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.2},
+        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.1},
                                        daemon=True, name="subtitles")
         self.thread.start()
 

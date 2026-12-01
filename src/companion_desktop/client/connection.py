@@ -88,6 +88,7 @@ class Link(QObject):
         self.attempt = 0
         self.busy = False
         self.closed = False
+        self._startup_lock = threading.Lock()
         self.retry = QTimer(self)
         self.retry.setSingleShot(True)
         self.retry.timeout.connect(self.connect_now)
@@ -99,9 +100,36 @@ class Link(QObject):
     # ------------------------------------------------------------ public
     def start_blocking(self):
         """First connection (from the launch worker thread). Raises TunnelError/other on failure."""
-        base, process = self._open()
-        self.probe(base)
-        return base, process
+        def start_process(*args, **kwargs):
+            with self._startup_lock:
+                if self.closed:
+                    raise TunnelError("closed")
+                self.process = subprocess.Popen(*args, **kwargs)
+                return self.process
+
+        def start_tunnel(server):
+            if self.tunnel_factory is open_tunnel:
+                return open_tunnel(server, popen=start_process)
+            process, port = self.tunnel_factory(server)
+            with self._startup_lock:
+                process_closed = self.closed
+                if not process_closed:
+                    self.process = process
+            if process_closed:
+                process.terminate()
+                raise TunnelError("closed")
+            return process, port
+
+        try:
+            base, process = self._open(start_tunnel)
+            if self.closed:
+                raise TunnelError("closed")
+            self.probe(base)
+            return base, process
+        except Exception:
+            with self._startup_lock:
+                self._terminate_tunnel()
+            raise
 
     def adopt(self, base, process):
         """Take over the link established during launch."""
@@ -148,18 +176,22 @@ class Link(QObject):
         threading.Thread(target=work, daemon=True, name="probe").start()
 
     def close(self):
-        self.closed = True
+        with self._startup_lock:
+            self.closed = True
+            self._terminate_tunnel()
         self.retry.stop()
         self.watch.stop()
+
+    def _terminate_tunnel(self):
         if self.process is not None and self.process.poll() is None:
             self.process.terminate()
 
     # ------------------------------------------------------------ internals
-    def _open(self):
+    def _open(self, tunnel_factory=None):
         base_url = self.server.get("base_url")
         if base_url:
             return base_url.rstrip("/"), None
-        process, port = self.tunnel_factory(self.server)
+        process, port = (tunnel_factory or self.tunnel_factory)(self.server)
         return f"http://127.0.0.1:{port}", process
 
     def _watch(self):
