@@ -329,6 +329,8 @@ def parse_args(argv=None):
 
 def main(argv=None, *, pid_probe=None):
     args = parse_args(argv)
+    if sys.platform == "win32":
+        os.environ.setdefault("QT_MULTIMEDIA_PREFERRED_PLUGINS", "windowsmediafoundation")
     QGuiApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)

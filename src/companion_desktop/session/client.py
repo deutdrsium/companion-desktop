@@ -206,7 +206,7 @@ class HttpTransport:
         self._wrapped = wrapped
         self._opener = build_opener(_NoRedirect())
 
-    def _call(self, data, before_send=None):
+    def _call(self, data, before_send=None, *, on_status=None):
         headers = {"Authorization": "Bearer " + self._credential, "Content-Type": "application/json"}
         req = Request(self.endpoint, data=data, headers=headers)
         opener = self._opener
@@ -216,10 +216,14 @@ class HttpTransport:
             if req.type == "http":
                 handlers.append(ProxyHandler({}))
             opener = build_opener(*handlers)
+        status = None
         try:
             with opener.open(req, timeout=self.timeout) as response:
+                if on_status is not None:
+                    status = response.getcode()
                 result = json.load(response)
         except HTTPError as exc:
+            status = exc.code
             if not self._wrapped:
                 try:
                     with exc:
@@ -234,6 +238,9 @@ class HttpTransport:
             raise ConnectionError("connection_lost") from None
         except (OSError, URLError, ValueError) as exc:
             raise ConnectionError("connection_lost") from exc
+        finally:
+            if on_status is not None:
+                on_status(status)
         if not isinstance(result, dict):
             raise ProtocolError("invalid_response")
         if not self._wrapped:
@@ -245,14 +252,18 @@ class HttpTransport:
     async def __call__(self, operation, payload):
         return await self.request(encode_request(operation, payload))
 
-    async def request(self, data, *, before_send=None):
+    async def request(self, data, *, before_send=None, on_status=None):
         result = Future()
 
         def run():
             if not result.set_running_or_notify_cancel():
                 return
             try:
-                result.set_result(self._call(data) if before_send is None else self._call(data, before_send))
+                if on_status is not None:
+                    value = self._call(data, before_send, on_status=on_status)
+                else:
+                    value = self._call(data) if before_send is None else self._call(data, before_send)
+                result.set_result(value)
             except Exception as error:
                 result.set_exception(error)
 

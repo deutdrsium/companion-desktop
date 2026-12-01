@@ -18,7 +18,7 @@ from ..contracts.wire import ProtocolError
 from ..session.client import DesktopSession, HttpTransport
 from .connection import frame_glance_allowed
 from .legacy_backend import LegacyBackend, SHUTDOWN_BUDGET_SECONDS
-from .shared_media import SharedMedia
+from .shared_media import SYNC_OPERATIONS, SharedMedia
 from .study_observation import StudyObservation
 from .study_together import END_TIMEOUT, REQUEST_TIMEOUT, StudyTogether
 
@@ -226,6 +226,12 @@ class DeviceBackend(LegacyBackend):
                 return endpoint == self.base + self.api + "/shared-media/glance" and before_send(writing_body)
 
             return await self.media_transport.request(data, before_send=current)
+        if operation in SYNC_OPERATIONS:
+            def log_status(status):
+                category = f"{status // 100}xx" if type(status) is int and 100 <= status <= 599 else "unavailable"
+                log.info("shared_media operation=%s seq=%d http=%s", operation, payload["seq"], category)
+
+            return await self.media_transport.request(data, on_status=log_status)
         return await self.media_transport.request(data)
 
     def _media_pose(self, event):

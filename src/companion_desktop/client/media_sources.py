@@ -15,7 +15,7 @@ from threading import Thread
 from time import monotonic
 from uuid import uuid4
 
-from PyQt5.QtCore import QObject, Qt, QUrl, pyqtSignal, pyqtSlot
+from PyQt5.QtCore import QObject, Qt, QTimer, QUrl, pyqtSignal, pyqtSlot
 
 
 _LOCATION = re.compile(
@@ -131,13 +131,14 @@ class MediaItem:
 
 class LocalPlayer(QObject):
     changed = pyqtSignal()
+    failed = pyqtSignal(str)
     frame_sampled = pyqtSignal(object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         from PyQt5.QtMultimedia import QAbstractVideoBuffer, QAudioProbe, QMediaContent, QMediaPlayer, QVideoFrame
 
-        self.player = QMediaPlayer(self, QMediaPlayer.VideoSurface)
+        self.player = QMediaPlayer(self) if sys.platform == "win32" else QMediaPlayer(self, QMediaPlayer.VideoSurface)
         self._content = QMediaContent
         self._video_frame = QVideoFrame
         self._cpu_video = QAbstractVideoBuffer.NoHandle
@@ -150,8 +151,14 @@ class LocalPlayer(QObject):
         self._probe.setSource(self.player)
         self._probe.audioBufferProbed.connect(self._audio)
         self._probe.flush.connect(self.reset_level)
+        self.load_error = None
+        self._load_timer = QTimer(self, singleShot=True, interval=8000)
+        self._load_timer.timeout.connect(lambda: self._fail("local_load_timeout"))
         self.player.setNotifyInterval(100)
         self.player.stateChanged.connect(self._video_state)
+        self.player.error.connect(self._player_error)
+        self.player.mediaStatusChanged.connect(self._media_status)
+        self.player.positionChanged.connect(self._position_changed)
         for signal in (self.player.positionChanged, self.player.durationChanged, self.player.stateChanged,
                        self.player.mediaStatusChanged, self.player.metaDataChanged):
             signal.connect(self.changed)
@@ -161,12 +168,42 @@ class LocalPlayer(QObject):
         if not path.is_file() or str(path).startswith("\\\\"):
             raise ValueError("local_file_required")
         self._key = None
+        self._load_timer.stop()
         self.player.stop()
         self._title = wire_text(path.stem, 160) or "本地媒体"
         self.reset_level()
-        self.player.setMedia(self._content(QUrl.fromLocalFile(str(path))))
+        self.load_error = None
         self._key = uuid4().hex
+        self._load_timer.start()
+        self.player.setMedia(self._content(QUrl.fromLocalFile(str(path))))
         self.changed.emit()
+
+    @property
+    def loading(self):
+        return self._load_timer.isActive()
+
+    def _player_error(self, error):
+        if error != self.player.NoError:
+            self._fail("local_playback_failed")
+
+    def _media_status(self, status):
+        player = self.player
+        if status == player.InvalidMedia:
+            self._fail("local_playback_failed")
+        elif status in (player.LoadedMedia, player.BufferingMedia, player.BufferedMedia, player.EndOfMedia):
+            self._load_timer.stop()
+
+    def _position_changed(self, position):
+        if position > 0:
+            self._load_timer.stop()
+
+    def _fail(self, reason):
+        if self._key is not None:
+            self._key = None
+            self.load_error = reason
+            self._load_timer.stop()
+            self.player.stop()
+            self.failed.emit(reason)
 
     def snapshot(self):
         player = self.player
@@ -260,6 +297,7 @@ class SystemMedia(QObject):
         self._selection = None
         self._watched = None
         self._watch = []
+        self._timeline_anchor = None
         self._completed.connect(self._finish, Qt.QueuedConnection)
 
     @pyqtSlot(object, object, object)
@@ -352,6 +390,7 @@ class SystemMedia(QObject):
                 pass
         self._watch.clear()
         self._watched = None
+        self._timeline_anchor = None
 
     def close(self):
         self._closed = True
@@ -368,7 +407,10 @@ class SystemMedia(QObject):
             return None
         self._watch_session(selection if selection and selection[0] == token else None, session)
         props = await asyncio.wait_for(session.try_get_media_properties_async(), 1)
-        return self.readback(token, props)
+        item = self.readback(token, props)
+        if item is None:
+            raise RuntimeError("system_media_unavailable")
+        return item
 
     def readback(self, token, props):
         session = self.sessions.get(token)
@@ -380,7 +422,9 @@ class SystemMedia(QObject):
         if status not in {"PLAYING", "PAUSED", "STOPPED"} or not raw_title:
             return None
         title = wire_text(raw_title, 160) or "媒体"
-        position = duration = stamp = None
+        raw_artist = props.artist
+        key = token, raw_title, raw_artist, props.track_number
+        position = duration = timeline_key = None
         timeline = session.get_timeline_properties()
         sampled_at = monotonic()
         rate = getattr(info, "playback_rate", None) or 1
@@ -390,18 +434,38 @@ class SystemMedia(QObject):
             start, end = timeline.start_time, timeline.end_time
             duration = int((end - start).total_seconds() * 1000) if end > start else None
             if duration is not None or timeline.position > start:
-                stamp = timeline.last_updated_time
                 position = max(0, int((timeline.position - start).total_seconds() * 1000))
-                if status == "PLAYING" and stamp.year > 1970:
-                    stamp = stamp if stamp.tzinfo is not None else stamp.replace(tzinfo=timezone.utc)
-                    age = (datetime.now(timezone.utc) - stamp).total_seconds()
-                    position = max(0, position + int(1000 * max(0, age) * rate))
+                raw_stamp = getattr(timeline, "last_updated_time", None)
+                age = None
+                if isinstance(raw_stamp, datetime) and raw_stamp.year > 1970:
+                    if raw_stamp.tzinfo is None:
+                        raw_stamp = raw_stamp.replace(tzinfo=timezone.utc)
+                    age = (datetime.now(timezone.utc) - raw_stamp).total_seconds()
+                previous = self._timeline_anchor
+                fallback_key = key, position, status, None
+                same_fallback_stamp = previous is not None and previous[0] == fallback_key and previous[-1] == raw_stamp
+                stamp = raw_stamp if age is not None and age >= 0 and not same_fallback_stamp else None
+                timeline_key = key, position, status, stamp
+                if previous is None or previous[0] != timeline_key:
+                    use_stamp = stamp is not None and (previous is None or previous[0][-1] != stamp)
+                    anchored_position, anchored_at, anchored_rate = position, sampled_at, rate
+                else:
+                    _, use_stamp, anchored_position, anchored_at, anchored_rate, _ = previous
+                if status == "PLAYING":
+                    elapsed = age if use_stamp else sampled_at - anchored_at
+                    active_rate = rate if use_stamp else anchored_rate
+                    position = max(0, anchored_position + 1000 * elapsed * active_rate)
                 if duration is not None:
                     position = min(position, duration)
-        raw_artist = props.artist
+                if status == "PLAYING" and not use_stamp and rate != anchored_rate:
+                    anchored_position, anchored_at, anchored_rate = position, sampled_at, rate
+                self._timeline_anchor = timeline_key, use_stamp, anchored_position, anchored_at, anchored_rate, raw_stamp
+                position = int(position)
+        if timeline_key is None:
+            self._timeline_anchor = None
         artist = wire_text(raw_artist, 120)
         ended = (status == "STOPPED" and position is not None and duration is not None
                  and duration - position <= 750)
-        return MediaItem((token, raw_title, raw_artist, props.track_number), title,
+        return MediaItem(key, title,
                          "playing" if status == "PLAYING" else "paused", position, duration,
-                         artist, ended=ended, timeline_key=stamp, sampled_at=sampled_at, playback_rate=rate)
+                         artist, ended=ended, timeline_key=timeline_key, sampled_at=sampled_at, playback_rate=rate)

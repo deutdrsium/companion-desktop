@@ -1,15 +1,17 @@
 import asyncio
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
 import json
 from threading import Event, get_ident
 from time import sleep
 from types import SimpleNamespace
+from urllib.error import HTTPError
 
 import pytest
 from PyQt5.QtCore import QObject, QTimer, pyqtSignal
 
-from companion_desktop.client import shared_media
+from companion_desktop.client import media_sources, shared_media
 from companion_desktop.client.media_sources import LocalPlayer, MediaItem, SystemMedia, TimedText
 from companion_desktop.contracts.wire import ProtocolError
 
@@ -19,7 +21,10 @@ REF = {"device_id": "device", "desktop_session_id": "session", "generation": 1}
 
 class LocalSource(QObject):
     changed = pyqtSignal()
+    failed = pyqtSignal(str)
     frame_sampled = pyqtSignal(object)
+    loading = False
+    load_error = None
 
     def __init__(self, parent):
         super().__init__(parent)
@@ -115,9 +120,341 @@ class SystemSource:
         return self.item
 
 
+@pytest.fixture
+def local_qt_player(monkeypatch):
+    from PyQt5 import QtMultimedia
+
+    class Playback(QObject):
+        VideoSurface = 1
+        NoMedia, LoadingMedia, LoadedMedia, BufferingMedia, BufferedMedia, EndOfMedia, InvalidMedia = range(7)
+        StoppedState, PlayingState = range(2)
+        NoError, FormatError = range(2)
+        error = pyqtSignal(int)
+        mediaStatusChanged = pyqtSignal(int)
+        stateChanged = pyqtSignal(int)
+        positionChanged = pyqtSignal(int)
+        durationChanged = pyqtSignal(int)
+        metaDataChanged = pyqtSignal()
+        during_load = "ready"
+
+        def __init__(self, parent, *flags):
+            super().__init__(parent)
+            self.flags = flags
+            self.status = self.NoMedia
+            self.playback = self.StoppedState
+            self.position_ms = 0
+
+        def setNotifyInterval(self, _):
+            pass
+
+        def setMedia(self, _):
+            self.set_status(self.LoadingMedia)
+            if self.during_load == "ready":
+                self.set_status(self.LoadedMedia)
+            elif self.during_load == "error":
+                self.error.emit(self.FormatError)
+            elif self.during_load == "invalid":
+                self.set_status(self.InvalidMedia)
+
+        def set_status(self, status):
+            self.status = status
+            self.mediaStatusChanged.emit(status)
+
+        def mediaStatus(self):
+            return self.status
+
+        def state(self):
+            return self.playback
+
+        def stop(self):
+            self.playback = self.StoppedState
+            self.stateChanged.emit(self.playback)
+
+        def play(self):
+            self.playback = self.PlayingState
+            self.stateChanged.emit(self.playback)
+
+        def position(self):
+            return self.position_ms
+
+        def duration(self):
+            return 100_000
+
+        def metaData(self, _):
+            return None
+
+    class Probe(QObject):
+        audioBufferProbed = pyqtSignal(object)
+        flush = pyqtSignal()
+
+        def setSource(self, _):
+            pass
+
+    monkeypatch.setattr(QtMultimedia, "QMediaPlayer", Playback)
+    monkeypatch.setattr(QtMultimedia, "QAudioProbe", Probe)
+    return Playback
+
+
+@pytest.mark.parametrize("platform", ["win32", "linux"])
+def test_local_player_uses_video_surface_hint_only_outside_windows(qapp, monkeypatch, local_qt_player, platform):
+    monkeypatch.setattr(media_sources.sys, "platform", platform)
+    player = LocalPlayer()
+    assert player.player.flags == (() if platform == "win32" else (local_qt_player.VideoSurface,))
+
+
+def test_local_player_stops_load_timer_when_playback_advances(qapp, local_qt_player, tmp_path):
+    local_qt_player.during_load = "loading"
+    path = tmp_path / "test.wav"
+    path.touch()
+    source = LocalPlayer()
+    source.load(path)
+    assert source.loading and source._load_timer.interval() == 8000
+    source.player.positionChanged.emit(0)
+    assert source.loading
+    source.player.positionChanged.emit(500)
+    assert not source.loading
+
+
 async def settle():
     for _ in range(8):
         await asyncio.sleep(0)
+
+
+@pytest.mark.parametrize("trigger", [
+    "sync_error", "sync_invalid", "async_error", "async_invalid", "timeout", "replacement_timeout",
+])
+def test_local_loading_failure_cleans_up_sharing_and_allows_new_file(
+        qapp, prefs, tmp_path, local_qt_player, trigger):
+    from PyQt5.QtTest import QSignalSpy
+    from test_together import cleanup, make
+
+    first, next_file = tmp_path / "first.wav", tmp_path / "next.wav"
+    for path in (first, next_file):
+        path.touch()
+    timeout = trigger.endswith("timeout")
+    expected = ("文件加载超时，请重试或改用「系统播放器」播放。" if timeout else
+                "无法播放此文件，格式不受支持或文件已损坏；可改用「系统播放器」播放。")
+    if trigger.startswith("sync"):
+        local_qt_player.during_load = trigger.removeprefix("sync_")
+    elif trigger == "timeout":
+        local_qt_player.during_load = "loading"
+
+    async def run():
+        host = MediaHost()
+        media = shared_media.SharedMedia(asyncio.get_running_loop(), host, lambda: REF)
+        together, panel, _ = make(prefs, media)
+        panel.show()
+        together.picker.open()
+        together.picker._chosen(str(first))
+        source = media.local_player
+        states = []
+        source.player.stateChanged.connect(states.append)
+        failed = QSignalSpy(source.failed)
+        if timeout:
+            source._load_timer.setInterval(10)
+        try:
+            assert together.begin(together.picker.values()) == (not trigger.startswith("sync"))
+            await settle()
+            started = trigger.startswith("async") or trigger == "replacement_timeout"
+            assert (host.state["media_id"] is not None) == started
+            if trigger == "async_error":
+                source.player.error.emit(source.player.FormatError)
+            elif trigger == "async_invalid":
+                source.player.set_status(source.player.InvalidMedia)
+            elif timeout:
+                if started:
+                    source.player.during_load = "loading"
+                    assert media.load_local(next_file)
+                assert failed or failed.wait(1000)
+            await settle()
+            assert not media.active and not together.active
+            assert states[-1] == local_qt_player.StoppedState
+            assert host.state["media_id"] is None
+            if started:
+                assert host.calls[-1][0] == "stop"
+            else:
+                assert not host.calls
+            assert together.picker.isVisible() and together.picker.error.text() == expected
+            together.picker.source.buttons[1].click()
+            assert not together.picker.error.text()
+            together.picker.source.buttons[0].click()
+            local_qt_player.during_load = "ready"
+            together.picker._chosen(str(next_file))
+            assert together.begin(together.picker.values())
+            await settle()
+            assert host.state["title"] == "next"
+            assert not together.picker.error.text()
+            together.end()
+            await settle()
+        finally:
+            await media.close()
+            cleanup(panel)
+
+    asyncio.run(run())
+
+
+def test_closed_local_player_cannot_fail_next_session(qapp, tmp_path, local_qt_player):
+    path = tmp_path / "fixture.wav"
+    path.touch()
+
+    async def run():
+        host = MediaHost()
+        media = shared_media.SharedMedia(asyncio.get_running_loop(), host, lambda: REF)
+        errors = []
+        media.error.connect(errors.append)
+        old = media.local_player
+        old.player.during_load = "loading"
+        assert media.load_local(path) and media.start("local_player", "music")
+        media.stop()
+        media.release_idle_sources()
+        assert media.load_local(path) and media.start("local_player", "music")
+        old.player.error.emit(old.player.FormatError)
+        await settle()
+        assert media.active and not errors and host.state["media_id"] is not None
+        media.stop()
+        await settle()
+        await media.close()
+
+    asyncio.run(run())
+
+
+def test_system_read_failure_recovers_or_clears_stale_card_and_lost_session(
+        qapp, prefs, monkeypatch):
+    from test_together import cleanup, make
+
+    class System(SystemSource):
+        async def snapshot(self, token):
+            if self.item is False:
+                raise TimeoutError()
+            return self.item
+
+    monkeypatch.setattr(shared_media, "SystemMedia", System)
+
+    async def run():
+        host = MediaHost()
+        now = [0]
+        media = shared_media.SharedMedia(asyncio.get_running_loop(), host, lambda: REF, clock=lambda: now[0])
+        together, panel, _ = make(prefs, media)
+        panel.show()
+        try:
+            await media._read_system(discover=True)
+            source = media._system
+            source.item = item = MediaItem("track", "First", "playing", 20_000, 120_000)
+            assert together.begin({"kind": "music", "source": "system_media", "system_id": "choice"})
+            await settle()
+            first_id = host.state["media_id"]
+            assert together.card.time.text() == "0:20 / 2:00"
+            source.item = False
+            await media._read_system()
+            assert together.card.time.text() == "0:20 / 2:00"
+            now[0] += 0.5
+            source.item = replace(item, position_ms=20_500)
+            await media._read_system()
+            assert host.state["media_id"] == first_id
+            source.item = False
+            await media._read_system()
+            now[0] += shared_media.SYSTEM_READ_GRACE_SECONDS
+            await media._read_system()
+            await settle()
+            assert media.active and media.current_item is None and host.state["media_id"] is None
+            assert together.card.title.full == "正在准备…" and not together.card.time.text()
+            source.item = replace(item, position_ms=23_000)
+            await media._read_system()
+            await settle()
+            assert together.card.time.text() == "0:23 / 2:00"
+            assert host.state["media_id"] is not None
+            source.item = None
+            await media._read_system()
+            await settle()
+            assert not media.active and not together.active and host.state["media_id"] is None
+        finally:
+            await media.close()
+            cleanup(panel)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("brief_recovery", [False, True], ids=["continuous", "brief_then_continuous"])
+def test_system_timeline_events_keep_grace_from_first_failure(qapp, prefs, monkeypatch, brief_recovery):
+    from test_together import cleanup, make
+
+    async def run():
+        release_timeout = asyncio.Event()
+
+        class System(SystemSource):
+            async def snapshot(self, token):
+                if self.item is False:
+                    await release_timeout.wait()
+                    release_timeout.clear()
+                    raise TimeoutError()
+                return self.item
+
+        monkeypatch.setattr(shared_media, "SystemMedia", System)
+        host = MediaHost()
+        now = [0]
+        media = shared_media.SharedMedia(asyncio.get_running_loop(), host, lambda: REF, clock=lambda: now[0])
+        together, panel, _ = make(prefs, media)
+        panel.show()
+        try:
+            await media._read_system(discover=True)
+            source = media._system
+            source.item = item = MediaItem("track", "First", "playing", 20_000, 120_000)
+            assert together.begin({"kind": "music", "source": "system_media", "system_id": "choice"})
+            await settle()
+            first_id = host.state["media_id"]
+            assert first_id is not None
+            if brief_recovery:
+                source.item = False
+                media._system_event("choice", "timeline")
+                await settle()
+                now[0] = 1.25
+                media._system_event("choice", "timeline")
+                release_timeout.set()
+                await settle()
+                now[0] += 0.65
+                source.item = replace(item, position_ms=21_000)
+                media._tick()
+                await settle()
+                assert together.card.time.text() == "0:21 / 2:00" and host.state["media_id"] == first_id
+                assert all(operation != "stop" for operation, _ in host.calls)
+                now[0] = 4
+
+            old_progress = together.card.time.text()
+            source.item = False
+            media._system_event("choice", "timeline")
+            await settle()
+            first_failure_at = now[0] + 0.5
+            for elapsed in (0, 0.5, 1.0):
+                now[0] = first_failure_at + elapsed
+                assert not media._poll_task.done()
+                media._system_event("choice", "timeline")
+                release_timeout.set()
+                await settle()
+                media._tick()
+                await settle()
+                assert together.card.time.text() == old_progress and host.state["media_id"] == first_id
+
+            now[0] = first_failure_at + shared_media.SYSTEM_READ_GRACE_SECONDS
+            assert not media._poll_task.done()
+            media._system_event("choice", "timeline")
+            media._tick()
+            await settle()
+            assert media.current_item is None and host.state["media_id"] is None
+            assert together.card.title.full == "正在准备…" and not together.card.time.text()
+            assert [operation for operation, _ in host.calls].count("stop") == 1
+
+            release_timeout.set()
+            await settle()
+            source.item = None
+            await media._read_system()
+            await settle()
+            assert not media.active and not together.active
+            assert [operation for operation, _ in host.calls].count("stop") == 1
+        finally:
+            await media.close()
+            cleanup(panel)
+
+    asyncio.run(run())
 
 
 def test_reconcile_heartbeat_track_change_and_permission_revocation(qapp, monkeypatch):
@@ -611,6 +948,150 @@ def test_system_stop_only_marks_end_with_timeline_evidence():
     assert source.readback("selection", props).ended
 
 
+@pytest.mark.parametrize("timestamp", ["absent", None, 0, datetime(1601, 1, 1), "future"])
+def test_system_invalid_timestamps_advance_and_reanchor(monkeypatch, timestamp):
+    now = [100]
+    monkeypatch.setattr(media_sources, "monotonic", lambda: now[0])
+    timeline = SimpleNamespace(start_time=timedelta(), end_time=timedelta(minutes=2),
+                               position=timedelta(seconds=20))
+    if timestamp != "absent":
+        timeline.last_updated_time = (datetime.now(timezone.utc) + timedelta(days=1) if timestamp == "future"
+                                      else timestamp)
+    info = SimpleNamespace(playback_status=SimpleNamespace(name="PLAYING"), playback_rate=1.5)
+    source = SystemMedia()
+    source.sessions["selection"] = SimpleNamespace(get_playback_info=lambda: info,
+                                                  get_timeline_properties=lambda: timeline)
+    props = SimpleNamespace(title="First", artist="", track_number=1)
+
+    assert source.readback("selection", props).position_ms == 20_000
+    now[0] += 4
+    assert source.readback("selection", props).position_ms == 26_000
+    timeline.position = timedelta(seconds=6)
+    assert source.readback("selection", props).position_ms == 6_000
+    now[0] += 2
+    assert source.readback("selection", props).position_ms == 9_000
+    info.playback_status.name = "PAUSED"
+    assert source.readback("selection", props).position_ms == 6_000
+    now[0] += 10
+    assert source.readback("selection", props).position_ms == 6_000
+    info.playback_status.name = "PLAYING"
+    assert source.readback("selection", props).position_ms == 6_000
+    now[0] += 4
+    assert source.readback("selection", props).position_ms == 12_000
+    props.title = "Second"
+    assert source.readback("selection", props).position_ms == 6_000
+    now[0] += 120
+    assert source.readback("selection", props).position_ms == 120_000
+
+
+def test_system_fallback_rate_change_keeps_elapsed_progress(monkeypatch):
+    now = [100]
+    monkeypatch.setattr(media_sources, "monotonic", lambda: now[0])
+    timeline = SimpleNamespace(start_time=timedelta(), end_time=timedelta(minutes=2),
+                               position=timedelta(seconds=20))
+    info = SimpleNamespace(playback_status=SimpleNamespace(name="PLAYING"), playback_rate=1)
+    source = SystemMedia()
+    source.sessions["selection"] = SimpleNamespace(get_playback_info=lambda: info,
+                                                  get_timeline_properties=lambda: timeline)
+    props = SimpleNamespace(title="First", artist="", track_number=1)
+
+    assert source.readback("selection", props).position_ms == 20_000
+    now[0] += 10
+    assert source.readback("selection", props).position_ms == 30_000
+    info.playback_rate = 0.5
+    assert source.readback("selection", props).position_ms == 30_000
+    now[0] += 4
+    assert source.readback("selection", props).position_ms == 32_000
+
+
+def test_system_fallback_ignores_changing_future_timestamps(monkeypatch):
+    now = [100]
+    monkeypatch.setattr(media_sources, "monotonic", lambda: now[0])
+    timeline = SimpleNamespace(start_time=timedelta(), end_time=timedelta(minutes=2),
+                               position=timedelta(seconds=20),
+                               last_updated_time=datetime.now(timezone.utc) + timedelta(days=1))
+    info = SimpleNamespace(playback_status=SimpleNamespace(name="PLAYING"), playback_rate=1.5)
+    source = SystemMedia()
+    source.sessions["selection"] = SimpleNamespace(get_playback_info=lambda: info,
+                                                  get_timeline_properties=lambda: timeline)
+    props = SimpleNamespace(title="First", artist="", track_number=1)
+
+    first = source.readback("selection", props)
+    assert first.position_ms == 20_000
+    for elapsed in range(1, 5):
+        now[0] += 1
+        timeline.last_updated_time += timedelta(seconds=1)
+        item = source.readback("selection", props)
+        assert item.timeline_key == first.timeline_key
+        assert item.position_ms == 20_000 + 1_500 * elapsed
+
+
+def test_system_fallback_keeps_advancing_when_clock_reaches_same_future_stamp(monkeypatch):
+    elapsed = [0]
+
+    class WallClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2025, 1, 1, tzinfo=tz) + timedelta(seconds=elapsed[0])
+
+    monkeypatch.setattr(media_sources, "datetime", WallClock)
+    monkeypatch.setattr(media_sources, "monotonic", lambda: 100 + elapsed[0])
+    timeline = SimpleNamespace(start_time=timedelta(), end_time=timedelta(minutes=2),
+                               position=timedelta(seconds=20),
+                               last_updated_time=WallClock.now(timezone.utc) + timedelta(seconds=2))
+    info = SimpleNamespace(playback_status=SimpleNamespace(name="PLAYING"), playback_rate=1.5)
+    source = SystemMedia()
+    source.sessions["selection"] = SimpleNamespace(get_playback_info=lambda: info,
+                                                  get_timeline_properties=lambda: timeline)
+    props = SimpleNamespace(title="First", artist="", track_number=1)
+
+    anchor = source.readback("selection", props)
+    assert anchor.position_ms == 20_000
+    for offset, expected in [(1, 21_500), (2, 23_000), (3, 24_500)]:
+        elapsed[0] = offset
+        item = source.readback("selection", props)
+        assert item.timeline_key == anchor.timeline_key
+        assert item.position_ms == expected
+
+
+def test_system_valid_timestamp_and_unchanged_timestamp_after_seek(monkeypatch):
+    now = [100]
+    monkeypatch.setattr(media_sources, "monotonic", lambda: now[0])
+    timeline = SimpleNamespace(start_time=timedelta(), end_time=timedelta(minutes=2),
+                               position=timedelta(seconds=20),
+                               last_updated_time=datetime.now(timezone.utc) - timedelta(seconds=5))
+    info = SimpleNamespace(playback_status=SimpleNamespace(name="PLAYING"), playback_rate=1.5)
+    source = SystemMedia()
+    source.sessions["selection"] = SimpleNamespace(get_playback_info=lambda: info,
+                                                  get_timeline_properties=lambda: timeline)
+    props = SimpleNamespace(title="First", artist="", track_number=1)
+    assert source.readback("selection", props).position_ms >= 27_500
+    timeline.position = timedelta(seconds=40)
+    assert source.readback("selection", props).position_ms == 40_000
+    now[0] += 4
+    assert source.readback("selection", props).position_ms == 46_000
+
+
+def test_system_distinguishes_empty_readback_from_disappeared_session():
+    source = SystemMedia()
+
+    async def properties():
+        return None
+
+    session = SimpleNamespace(try_get_media_properties_async=properties)
+    source.sessions["selection"] = session
+    live = [session]
+    source.manager = SimpleNamespace(get_sessions=lambda: live)
+
+    async def run():
+        with pytest.raises(RuntimeError, match="system_media_unavailable"):
+            await source._snapshot("selection", None)
+        live.clear()
+        assert await source._snapshot("selection", None) is None
+
+    asyncio.run(run())
+
+
 def test_shared_media_http_uses_existing_authenticated_transport(monkeypatch):
     from companion_desktop.client import device_backend
 
@@ -648,6 +1129,63 @@ def test_shared_media_http_uses_existing_authenticated_transport(monkeypatch):
                      {"operation": "status", "session": REF, "payload": {}}),
                     ("http://127.0.0.1/desktop/shared-media/glance",
                      {"operation": "glance", "session": REF, "payload": payload})]
+
+
+def test_shared_media_sync_logs_only_operation_seq_http_and_ack_category(qapp, caplog, monkeypatch, tmp_path):
+    from companion_desktop.client import device_backend
+    from companion_desktop.session import client
+
+    file_path = str(tmp_path / "local-audio.wav")
+    credential = "fixture-" + tmp_path.name
+    title = "Synthetic media title"
+    private_reason = f"{file_path} {credential} {title}"
+
+    def open_request(request, *, timeout):
+        assert request.get_header("Authorization") == "Bearer " + credential
+        wire = json.loads(request.data)
+        operation, payload = wire["operation"], wire["payload"]
+        if operation == "stop":
+            raise HTTPError(request.full_url, 503, private_reason, {}, None)
+        if operation == "update":
+            body = {"status": "error", "reason": private_reason}
+        else:
+            body = {"status": "ok", "data": {
+                "state": {"media_id": payload["media_id"], "seq": payload["seq"], "status": "playing"},
+                "reaction": None, "private_field": private_reason,
+            }}
+        response = BytesIO(json.dumps(body).encode())
+        response.getcode = lambda: 200
+        return response
+
+    monkeypatch.setattr(client, "build_opener", lambda *_: SimpleNamespace(open=open_request))
+    backend = SimpleNamespace(base="http://127.0.0.1", api="/desktop", key=credential, media_transport=None)
+
+    async def request(operation, ref, payload):
+        return await device_backend.DeviceBackend._shared_media_request(backend, operation, ref, payload)
+
+    async def run():
+        media = shared_media.SharedMedia(asyncio.get_running_loop(), request, lambda: REF)
+        media._adopt_session(REF)
+        snapshot = {"kind": "music", "source": "local_player", "status": "playing", "title": title}
+        payload = {"seq": 0, "media_id": "fixture-media", "media": snapshot}
+        assert await media._sync_ack("start", REF, payload)
+        with pytest.raises(ProtocolError):
+            await media._sync_ack("update", REF, {**payload, "seq": 1})
+        with pytest.raises(ConnectionError):
+            await media._sync_ack("stop", REF, {**payload, "seq": 2})
+        await media.close()
+
+    with caplog.at_level("INFO"):
+        asyncio.run(run())
+    assert [record.message for record in caplog.records if record.message.startswith("shared_media ")] == [
+        "shared_media operation=start seq=0 http=2xx",
+        "shared_media operation=start seq=0 ack=ok",
+        "shared_media operation=update seq=1 http=2xx",
+        "shared_media operation=update seq=1 error=protocol_error",
+        "shared_media operation=stop seq=2 http=5xx",
+        "shared_media operation=stop seq=2 error=connection_lost",
+    ]
+    assert all(value not in caplog.text for value in (file_path, credential, title, "fixture-media", "private_field"))
 
 
 def test_controller_presents_without_chat_and_drops_late_synthesis(qapp, prefs, monkeypatch):

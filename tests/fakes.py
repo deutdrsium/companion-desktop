@@ -174,6 +174,7 @@ class FakeMedia(QObject):
         if path.endswith(".bad"):
             raise ValueError("local_file_required")
         self.loaded = (path, timed_text)
+        return True
 
     def select_system(self, source_id):
         self.selected = source_id
