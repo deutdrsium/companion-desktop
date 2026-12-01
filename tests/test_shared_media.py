@@ -374,7 +374,8 @@ def test_system_read_failure_recovers_or_clears_stale_card_and_lost_session(
     asyncio.run(run())
 
 
-def test_system_timeline_events_cannot_extend_stale_readback(qapp, prefs, monkeypatch):
+@pytest.mark.parametrize("brief_recovery", [False, True], ids=["continuous", "brief_then_continuous"])
+def test_system_timeline_events_keep_grace_from_first_failure(qapp, prefs, monkeypatch, brief_recovery):
     from test_together import cleanup, make
 
     async def run():
@@ -397,25 +398,43 @@ def test_system_timeline_events_cannot_extend_stale_readback(qapp, prefs, monkey
         try:
             await media._read_system(discover=True)
             source = media._system
-            source.item = MediaItem("track", "First", "playing", 20_000, 120_000)
+            source.item = item = MediaItem("track", "First", "playing", 20_000, 120_000)
             assert together.begin({"kind": "music", "source": "system_media", "system_id": "choice"})
             await settle()
             first_id = host.state["media_id"]
             assert first_id is not None
+            if brief_recovery:
+                source.item = False
+                media._system_event("choice", "timeline")
+                await settle()
+                now[0] = 1.25
+                media._system_event("choice", "timeline")
+                release_timeout.set()
+                await settle()
+                now[0] += 0.65
+                source.item = replace(item, position_ms=21_000)
+                media._tick()
+                await settle()
+                assert together.card.time.text() == "0:21 / 2:00" and host.state["media_id"] == first_id
+                assert all(operation != "stop" for operation, _ in host.calls)
+                now[0] = 4
+
+            old_progress = together.card.time.text()
             source.item = False
             media._system_event("choice", "timeline")
             await settle()
-            for elapsed in (0.5, 1.0):
-                now[0] = elapsed
+            first_failure_at = now[0] + 0.5
+            for elapsed in (0, 0.5, 1.0):
+                now[0] = first_failure_at + elapsed
                 assert not media._poll_task.done()
                 media._system_event("choice", "timeline")
                 release_timeout.set()
                 await settle()
                 media._tick()
                 await settle()
-                assert together.card.time.text() == "0:20 / 2:00" and host.state["media_id"] == first_id
+                assert together.card.time.text() == old_progress and host.state["media_id"] == first_id
 
-            now[0] = 1.5
+            now[0] = first_failure_at + shared_media.SYSTEM_READ_GRACE_SECONDS
             assert not media._poll_task.done()
             media._system_event("choice", "timeline")
             media._tick()
@@ -1005,6 +1024,34 @@ def test_system_fallback_ignores_changing_future_timestamps(monkeypatch):
         item = source.readback("selection", props)
         assert item.timeline_key == first.timeline_key
         assert item.position_ms == 20_000 + 1_500 * elapsed
+
+
+def test_system_fallback_keeps_advancing_when_clock_reaches_same_future_stamp(monkeypatch):
+    elapsed = [0]
+
+    class WallClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2025, 1, 1, tzinfo=tz) + timedelta(seconds=elapsed[0])
+
+    monkeypatch.setattr(media_sources, "datetime", WallClock)
+    monkeypatch.setattr(media_sources, "monotonic", lambda: 100 + elapsed[0])
+    timeline = SimpleNamespace(start_time=timedelta(), end_time=timedelta(minutes=2),
+                               position=timedelta(seconds=20),
+                               last_updated_time=WallClock.now(timezone.utc) + timedelta(seconds=2))
+    info = SimpleNamespace(playback_status=SimpleNamespace(name="PLAYING"), playback_rate=1.5)
+    source = SystemMedia()
+    source.sessions["selection"] = SimpleNamespace(get_playback_info=lambda: info,
+                                                  get_timeline_properties=lambda: timeline)
+    props = SimpleNamespace(title="First", artist="", track_number=1)
+
+    anchor = source.readback("selection", props)
+    assert anchor.position_ms == 20_000
+    for offset, expected in [(1, 21_500), (2, 23_000), (3, 24_500)]:
+        elapsed[0] = offset
+        item = source.readback("selection", props)
+        assert item.timeline_key == anchor.timeline_key
+        assert item.position_ms == expected
 
 
 def test_system_valid_timestamp_and_unchanged_timestamp_after_seek(monkeypatch):

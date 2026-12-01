@@ -51,8 +51,9 @@ class SharedMedia(QObject):
         self._system_changed.connect(self._system_event, Qt.QueuedConnection)
         self._system_token = None
         self._system_serial = 0
+        self._system_start_serial = 0
         self._system_pending = False
-        self._system_read_at = None
+        self._system_failed_at = None
         self._sources = ()
         self._poll_task = self._sync_task = self._comment_task = None
         self._timer = QTimer(self, interval=150)
@@ -204,6 +205,7 @@ class SharedMedia(QObject):
         self._owner_speaking = False
         if source == "system_media":
             self._system_serial += 1
+            self._system_start_serial = self._system_serial
             self._system_pending = True
             try:
                 self._system.watch(self._system_token, self._system_changed.emit)
@@ -228,7 +230,7 @@ class SharedMedia(QObject):
         self._desired_id = self._item = None
         self._seek_until = 0
         self._system_pending = False
-        self._system_read_at = None
+        self._system_failed_at = None
         self._timer.stop()
         self._system.unwatch()
         self.interrupt_reaction()
@@ -428,9 +430,8 @@ class SharedMedia(QObject):
             self._poll_task = self.loop.create_task(self._read_system(discover=discover))
 
     def _expire_system_readback(self):
-        if self._system_read_at is not None and self.clock() - self._system_read_at >= SYSTEM_READ_GRACE_SECONDS:
-            self._system_read_at = None
-            self._system_pending = True
+        if (self._item is not None and self._system_failed_at is not None
+                and self.clock() - self._system_failed_at >= SYSTEM_READ_GRACE_SECONDS):
             self._observe(None)
 
     async def _read_system(self, *, discover=False):
@@ -454,16 +455,20 @@ class SharedMedia(QObject):
         except (ImportError, OSError, RuntimeError, TimeoutError):
             unavailable, item = True, None
         if (not self._armed or self._source != "system_media" or ref != self._ref
-                or token != self._system_token or serial != self._system_serial):
+                or token != self._system_token or serial < self._system_start_serial):
             return
         if unavailable:
             self._system_pending = True
+            if self._system_failed_at is None:
+                self._system_failed_at = self.clock()
             self._expire_system_readback()
+        elif serial != self._system_serial:
+            return
         elif item is None:
             self.stop()
             self.error.emit("system_media_unavailable")
         else:
-            self._system_read_at = self.clock()
+            self._system_failed_at = None
             self._system_pending = False
             self._observe(item)
 

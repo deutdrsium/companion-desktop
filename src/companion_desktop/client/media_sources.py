@@ -435,19 +435,22 @@ class SystemMedia(QObject):
             duration = int((end - start).total_seconds() * 1000) if end > start else None
             if duration is not None or timeline.position > start:
                 position = max(0, int((timeline.position - start).total_seconds() * 1000))
-                stamp = getattr(timeline, "last_updated_time", None)
+                raw_stamp = getattr(timeline, "last_updated_time", None)
                 age = None
-                if isinstance(stamp, datetime) and stamp.year > 1970:
-                    stamp = stamp if stamp.tzinfo is not None else stamp.replace(tzinfo=timezone.utc)
-                    age = (datetime.now(timezone.utc) - stamp).total_seconds()
-                if age is None or age < 0:
-                    stamp = None
-                timeline_key = key, position, status, stamp
+                if isinstance(raw_stamp, datetime) and raw_stamp.year > 1970:
+                    if raw_stamp.tzinfo is None:
+                        raw_stamp = raw_stamp.replace(tzinfo=timezone.utc)
+                    age = (datetime.now(timezone.utc) - raw_stamp).total_seconds()
                 previous = self._timeline_anchor
+                fallback_key = key, position, status, None
+                same_fallback_stamp = previous is not None and previous[0] == fallback_key and previous[-1] == raw_stamp
+                stamp = raw_stamp if age is not None and age >= 0 and not same_fallback_stamp else None
+                timeline_key = key, position, status, stamp
                 if previous is None or previous[0] != timeline_key:
                     use_stamp = stamp is not None and (previous is None or previous[0][-1] != stamp)
-                    self._timeline_anchor = timeline_key, use_stamp, position, sampled_at, rate
-                _, use_stamp, anchored_position, anchored_at, anchored_rate = self._timeline_anchor
+                    anchored_position, anchored_at, anchored_rate = position, sampled_at, rate
+                else:
+                    _, use_stamp, anchored_position, anchored_at, anchored_rate, _ = previous
                 if status == "PLAYING":
                     elapsed = age if use_stamp else sampled_at - anchored_at
                     active_rate = rate if use_stamp else anchored_rate
@@ -455,7 +458,8 @@ class SystemMedia(QObject):
                 if duration is not None:
                     position = min(position, duration)
                 if status == "PLAYING" and not use_stamp and rate != anchored_rate:
-                    self._timeline_anchor = timeline_key, False, position, sampled_at, rate
+                    anchored_position, anchored_at, anchored_rate = position, sampled_at, rate
+                self._timeline_anchor = timeline_key, use_stamp, anchored_position, anchored_at, anchored_rate, raw_stamp
                 position = int(position)
         if timeline_key is None:
             self._timeline_anchor = None
