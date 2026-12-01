@@ -1,4 +1,4 @@
-import os
+import ctypes
 import subprocess
 import sys
 from threading import Event, current_thread
@@ -8,7 +8,7 @@ import pytest
 from PyQt5.QtWidgets import QApplication
 
 from companion_desktop.client import config, connection
-from companion_desktop.client.launcher import Launch, parse_args, pid_alive
+from companion_desktop.client.launcher import Launch, WindowsProcess, parse_args, posix_pid_alive
 from companion_desktop.ui.paint import Character
 from companion_desktop.ui.tray import Tray
 
@@ -16,9 +16,11 @@ from companion_desktop.ui.tray import Tray
 def test_exit_with_pid_is_optional():
     assert parse_args([]).exit_with_pid is None
     assert parse_args(["--steam-autostart", "--exit-with-pid", "123"]).exit_with_pid == 123
+    assert parse_args(["--exit-with-pid", "4294967295"]).exit_with_pid == 4294967295
 
 
-@pytest.mark.parametrize("value", ["0", "-4", "1.5", "abc", ""])
+@pytest.mark.parametrize("value", ["0", "-4", "1.5", "abc", "", "1_23", "4294967296", "+123", " 123",
+                                  "123 ", "１２３"])
 def test_exit_with_pid_rejects_invalid_values(value):
     with pytest.raises(SystemExit) as error:
         parse_args(["--exit-with-pid", value])
@@ -26,13 +28,60 @@ def test_exit_with_pid_rejects_invalid_values(value):
 
 
 def test_pid_probe_detects_real_process_exit():
-    assert pid_alive(os.getpid())
     with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read(); sys.exit(259)"],
                           stdin=subprocess.PIPE) as process:
-        assert pid_alive(process.pid)
-        process.stdin.close()
-        process.wait(timeout=3)
-        assert not pid_alive(process.pid)
+        tracked = WindowsProcess(process.pid) if sys.platform == "win32" else None
+        probe = tracked.is_alive if tracked else lambda: posix_pid_alive(process.pid)
+        try:
+            assert probe()
+            process.stdin.close()
+            process.wait(timeout=3)
+            assert not probe()
+        finally:
+            if tracked:
+                tracked.close()
+
+
+def test_windows_watchdog_tracks_original_handle_after_pid_reuse(qapp, monkeypatch):
+    original, replacement = 0x123456789, 0x223456789
+    kernel = Mock()
+    kernel.OpenProcess.side_effect = [original, replacement]
+    states = {original: 258, replacement: 258}
+    kernel.WaitForSingleObject.side_effect = lambda handle, _timeout: states[handle]
+    monkeypatch.setattr(ctypes, "WinDLL", Mock(return_value=kernel), raising=False)
+    monkeypatch.setattr(sys, "platform", "win32")
+    quit_app = Mock()
+    monkeypatch.setattr(QApplication, "quit", quit_app)
+    launch = Launch(parse_args(["--exit-with-pid", "123"]))
+    try:
+        assert launch.start_watchdog()
+        launch.pid_timer.timeout.emit()
+        quit_app.assert_not_called()
+
+        states[original] = 0
+        launch.pid_timer.timeout.emit()
+        quit_app.assert_called_once_with()
+        assert not launch.pid_timer.isActive()
+    finally:
+        launch.shutdown()
+    kernel.OpenProcess.assert_called_once_with(0x101000, False, 123)
+    assert all(call.args == (original, 0) for call in kernel.WaitForSingleObject.call_args_list)
+    kernel.CloseHandle.assert_called_once_with(original)
+
+
+@pytest.mark.parametrize(("error", "alive"), [(5, True), (87, False)])
+def test_windows_probe_treats_inaccessible_process_as_unknown(monkeypatch, error, alive):
+    kernel = Mock()
+    kernel.OpenProcess.return_value = None
+    monkeypatch.setattr(ctypes, "WinDLL", Mock(return_value=kernel), raising=False)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: error, raising=False)
+    process = WindowsProcess(123)
+    try:
+        assert process.is_alive() is alive
+    finally:
+        process.close()
+    kernel.WaitForSingleObject.assert_not_called()
+    kernel.CloseHandle.assert_not_called()
 
 
 def test_dead_pid_skips_startup(qapp):

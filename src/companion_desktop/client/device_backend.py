@@ -17,12 +17,13 @@ from ..avatar.vts import VTSOutput
 from ..contracts.wire import ProtocolError
 from ..session.client import DesktopSession, HttpTransport
 from .connection import frame_glance_allowed
-from .legacy_backend import LegacyBackend, SCREEN_END_GRACE_SECONDS
+from .legacy_backend import LegacyBackend, SHUTDOWN_BUDGET_SECONDS
 from .shared_media import SharedMedia
 from .study_observation import StudyObservation
 from .study_together import END_TIMEOUT, REQUEST_TIMEOUT, StudyTogether
 
 log = logging.getLogger(__name__)
+ASYNC_SHUTDOWN_BUDGET_SECONDS = 1.6
 STUDY_OBSERVE_RESPONSE_LIMIT = 32 * 1024
 
 
@@ -424,29 +425,30 @@ class DeviceBackend(LegacyBackend):
     def close(self, generation):
         if self.closed:
             return
+        deadline = monotonic() + SHUTDOWN_BUDGET_SECONDS
         self._stop_workers()
         self.timer.stop()
         self.cursor_timer.stop()
-        self.study_together.end("shutdown")
-        self.session.request_close()
-        deadline = monotonic() + SCREEN_END_GRACE_SECONDS
         worker = self._start_screen_end(generation)
-        if not self.loop.is_closed():
-            for task in self.tasks:
-                task.cancel()
+        try:
+            self.study_together.end("shutdown")
+            self.session.request_close()
+            if not self.loop.is_closed():
+                for task in self.tasks:
+                    task.cancel()
 
-            async def finish():
-                try:
+                async def finish():
+                    cleanup = [self.shared_media.close(), self.session.close(), self.study_together.close()]
                     if self.stardew is not None:
-                        await self.stardew.close()
-                    await self.shared_media.close()
-                    await self.session.close()
+                        cleanup.append(self.stardew.close())
+                    await asyncio.gather(*cleanup, asyncio.gather(*self.tasks, return_exceptions=True))
+
+                remaining = max(0, min(deadline - monotonic(), ASYNC_SHUTDOWN_BUDGET_SECONDS))
+                try:
+                    self.loop.run_until_complete(asyncio.wait_for(finish(), remaining))
+                except asyncio.TimeoutError:
+                    log.info("Desktop session cleanup timed out during shutdown")
                 finally:
-                    await asyncio.gather(*self.tasks, return_exceptions=True)
-
-            async def shutdown():
-                await asyncio.gather(finish(), self.study_together.close())
-
-            self.loop.run_until_complete(shutdown())
-            self.loop.close()
-        worker.join(timeout=max(0, deadline - monotonic()))
+                    self.loop.close()
+        finally:
+            worker.join(timeout=max(0, deadline - monotonic()))

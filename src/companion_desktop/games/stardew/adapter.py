@@ -380,4 +380,4 @@ class StardewBridge:
     async def close(self):
         self.stop()
         if self._cleanup is not None:
-            await asyncio.shield(self._cleanup)
+            await self._cleanup

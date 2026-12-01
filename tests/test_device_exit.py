@@ -11,6 +11,7 @@ import subprocess
 import sys
 from threading import Event, Lock, Thread, current_thread
 from time import monotonic
+from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -21,19 +22,20 @@ from PyQt5.QtWidgets import QApplication
 from urllib3.connection import HTTPConnection
 
 from astrbot_plugin_desktop_access.session import Binding, SessionHost
-from companion_desktop.client import config, launcher
+from companion_desktop.client import config
 from companion_desktop.client.connection import Link
 from companion_desktop.client.controller import Controller
 from companion_desktop.client.device_backend import DeviceBackend
 from companion_desktop.client.launcher import Launch, SingleInstance, main
 from companion_desktop.client.subtitle_server import SubtitleServer
 from companion_desktop.contracts.wire import ProtocolError
+from companion_desktop.games.stardew.mcp_client import McpClient
 from companion_desktop.session.client import DesktopSession, HttpTransport
 from companion_desktop.ui.settings import Prefs
 from companion_desktop.ui.tray import Tray
 
 
-@pytest.mark.parametrize("phase", ["backoff", "in_flight", "screen_connect", "tracked_pid"])
+@pytest.mark.parametrize("phase", ["backoff", "in_flight", "screen_connect", "stardew_timeout", "tracked_pid"])
 def test_quit_clears_screen_and_releases_instance(tmp_path, phase):
     mutex = f"DesktopExitTest-{uuid4().hex}"
     repo = Path(__file__).resolve().parents[1]
@@ -48,7 +50,7 @@ def test_quit_clears_screen_and_releases_instance(tmp_path, phase):
     assert completed.returncode == 0, completed.stderr
     quit_started, operations = json.loads(completed.stdout)
     assert finished - quit_started < 2
-    if phase == "tracked_pid":
+    if phase in {"screen_connect", "stardew_timeout", "tracked_pid"}:
         assert operations[0] == "register" and operations.count("disconnect") == 1
     else:
         assert operations == ["register"] * (3 if phase == "in_flight" else 2)
@@ -160,7 +162,9 @@ def run_client(phase, folder, mutex):
     stalled = Event()
     screen_open = Event()
     screen_end = Event()
+    cancel_action = Event()
     release = Event()
+    connected_phase = phase in {"screen_connect", "stardew_timeout", "tracked_pid"}
     host = SessionHost()
     binding = Binding("device-demo", "binding-demo", frozenset({"speak"}))
     host_lock = Lock()
@@ -169,7 +173,7 @@ def run_client(phase, folder, mutex):
         if handler.path == "/session":
             operation = body["operation"]
             operations.append(operation)
-            if phase == "tracked_pid":
+            if connected_phase:
                 with host_lock:
                     result = host.handle(binding, operation, body["payload"])
                 handler.respond(result)
@@ -179,6 +183,11 @@ def run_client(phase, folder, mutex):
                 release.wait(15)
                 return
             handler.send_error(500)
+            return
+        if handler.path == "/mcp":
+            assert body["method"] == "tools/call" and body["params"]["name"] == "cancel_action"
+            cancel_action.set()
+            release.wait(15)
             return
         if handler.path == "/screen":
             action = body["action"]
@@ -196,8 +205,9 @@ def run_client(phase, folder, mutex):
     connect = HTTPConnection._new_conn
 
     def delayed_connect(connection):
-        if phase == "screen_connect" and current_thread().name == "screen-end":
-            release.wait(0.75)
+        if connected_phase and current_thread().name == "screen-end":
+            assert connection.timeout > 1.5
+            release.wait(1.5)
             assert not link.closed
         return connect(connection)
 
@@ -219,6 +229,11 @@ def run_client(phase, folder, mutex):
         link = launch.link = Link({"base_url": base}, lambda _: None)
         link.adopt(base, None)
         backend = DeviceBackend(base, "demo", cfg, folder)
+        if phase == "stardew_timeout":
+            mcp = McpClient(base + "/mcp")
+            mcp.tools = frozenset({"cancel_action"})
+            window = SimpleNamespace(client=mcp, state=None)
+            backend.stardew._cleanup = backend.loop.create_task(backend.stardew._cancel_and_read(window, None))
         controller = Controller(character, cfg["title"], prefs, backend, link=link,
                                 subtitles=launch.subtitles, device=True)
         launch.controller = controller
@@ -230,7 +245,7 @@ def run_client(phase, folder, mutex):
         def quit_when_ready():
             nonlocal quit_started
             connection = backend.session.connection
-            if phase == "tracked_pid":
+            if connected_phase:
                 ready = screen_open.is_set() and connection["state"] == "connected"
             elif phase == "in_flight":
                 ready = stalled.is_set()
@@ -255,19 +270,24 @@ def run_client(phase, folder, mutex):
     args = ["--no-helpers"]
     if phase == "tracked_pid":
         args.extend(["--exit-with-pid", "123"])
+    if phase == "stardew_timeout":
+        cfg["stardew"] = {"enabled": True}
     with (loopback(dispatch) as base, patch.object(Launch, "begin", begin),
           patch.object(config, "load", return_value=cfg),
-          patch.object(launcher, "pid_alive", side_effect=lambda pid: pid == 123 and quit_started is None),
           patch.object(QApplication, "setAttribute"),
           patch.object(HTTPConnection, "_new_conn", delayed_connect)):
         try:
-            assert main(args) == 0
+            assert main(args, pid_probe=lambda pid: pid == 123 and quit_started is None) == 0
             assert backend.closed and backend.loop.is_closed()
             assert backend.session.connection["state"] == "closed"
             assert screen_end.is_set() and link.closed
-            if phase == "tracked_pid":
+            if connected_phase:
                 assert screen_actions == ["open", "end"]
                 assert host.current_session(binding.device_id) is None
+            if phase == "stardew_timeout":
+                assert cancel_action.is_set() and backend.stardew._cleanup is None
+                assert not asyncio.all_tasks(backend.loop)
+            if phase == "tracked_pid":
                 assert controller.quitting and not controller.tray.icon.isVisible()
             reopened = SingleInstance(mutex)
             try:

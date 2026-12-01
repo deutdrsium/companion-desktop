@@ -20,7 +20,8 @@ from .protocol import read_sse
 log = logging.getLogger(__name__)
 
 SKIP_CHAINS = {"tool_call", "tool_call_result", "reasoning", "agent_stats"}
-SCREEN_END_GRACE_SECONDS = 1.25
+SHUTDOWN_BUDGET_SECONDS = 1.75
+SCREEN_END_TIMEOUT_SECONDS = 1.65
 
 
 class ConnectionLost(RuntimeError):
@@ -230,11 +231,11 @@ class LegacyBackend(QObject):
 
     def close(self, generation):
         self._stop_workers()
-        self._start_screen_end(generation).join(timeout=SCREEN_END_GRACE_SECONDS)
+        self._start_screen_end(generation).join(timeout=SHUTDOWN_BUDGET_SECONDS)
 
     def _start_screen_end(self, generation):
         worker = threading.Thread(target=self._end_screen, args=(generation,), daemon=True, name="screen-end",
-                                  kwargs={"timeout": (SCREEN_END_GRACE_SECONDS, SCREEN_END_GRACE_SECONDS)})
+                                  kwargs={"timeout": (SCREEN_END_TIMEOUT_SECONDS, SCREEN_END_TIMEOUT_SECONDS)})
         worker.start()
         return worker
 

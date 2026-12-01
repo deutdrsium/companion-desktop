@@ -25,7 +25,7 @@ from .connection import Link, TunnelError
 from .legacy_backend import LegacyBackend, probe
 
 log = logging.getLogger("companion_desktop")
-PID_CHECK_INTERVAL_MS = 400
+PID_CHECK_INTERVAL_MS = 75
 
 
 def setup_logging(folder):
@@ -59,37 +59,47 @@ class SingleInstance:
             self.handle = None
 
 
-def pid_alive(pid):
-    if sys.platform != "win32":
-        try:
-            os.kill(pid, 0)
-        except (ProcessLookupError, OverflowError):
-            return False
-        except PermissionError:
-            return True
-        return True
-
-    import ctypes
-    from ctypes import wintypes
-
-    if pid > 0xFFFFFFFF:
-        return False
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    kernel.OpenProcess.restype = wintypes.HANDLE
-    kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-    kernel.WaitForSingleObject.restype = wintypes.DWORD
-    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-    query_limited_information, synchronize = 0x1000, 0x100000
-    handle = kernel.OpenProcess(query_limited_information | synchronize, False, pid)
-    if not handle:
-        invalid_parameter = 87
-        return ctypes.get_last_error() != invalid_parameter
+def posix_pid_alive(pid):
     try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, OverflowError):
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+class WindowsProcess:
+    def __init__(self, pid):
+        self.handle = None
+        import ctypes
+        from ctypes import wintypes
+
+        self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        self.kernel.OpenProcess.restype = wintypes.HANDLE
+        self.kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        self.kernel.WaitForSingleObject.restype = wintypes.DWORD
+        self.kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        self.kernel.CloseHandle.restype = wintypes.BOOL
+        query_limited_information, synchronize = 0x1000, 0x100000
+        invalid_parameter = 87
+        self.handle = self.kernel.OpenProcess(query_limited_information | synchronize, False, pid)
+        self._unknown = not self.handle and ctypes.get_last_error() != invalid_parameter
+
+    def is_alive(self):
+        if not self.handle:
+            return self._unknown
         wait_object_0 = 0
-        return kernel.WaitForSingleObject(handle, 0) != wait_object_0
-    finally:
-        kernel.CloseHandle(handle)
+        return self.kernel.WaitForSingleObject(self.handle, 0) != wait_object_0
+
+    def close(self):
+        if self.handle:
+            self.kernel.CloseHandle(self.handle)
+            self.handle = None
+
+    def __del__(self):
+        self.close()
 
 
 def explain(error):
@@ -120,7 +130,8 @@ class Launch(QObject):
         self.link = None
         self.subtitles = None
         self._key = None
-        self.pid_probe = pid_probe if pid_probe is not None else pid_alive
+        self.pid_probe = pid_probe
+        self._pid_process = None
         self.pid_timer = None
         self.connected.connect(self._connected)
         self.failed.connect(self._failed)
@@ -130,17 +141,34 @@ class Launch(QObject):
         pid = self.args.exit_with_pid
         if pid is None:
             return True
-        if not self.pid_probe(pid):
+        if self.pid_probe is None and sys.platform == "win32":
+            self._pid_process = WindowsProcess(pid)
+        if not self._exit_pid_alive():
+            self.stop_watchdog()
             return False
         self.pid_timer = QTimer(self, interval=PID_CHECK_INTERVAL_MS, timerType=Qt.PreciseTimer)
         self.pid_timer.timeout.connect(self._check_exit_pid)
         self.pid_timer.start()
         return True
 
+    def _exit_pid_alive(self):
+        if self.pid_probe is not None:
+            return self.pid_probe(self.args.exit_with_pid)
+        if self._pid_process is not None:
+            return self._pid_process.is_alive()
+        return posix_pid_alive(self.args.exit_with_pid)
+
+    def stop_watchdog(self):
+        if self.pid_timer is not None:
+            self.pid_timer.stop()
+        if self._pid_process is not None:
+            self._pid_process.close()
+            self._pid_process = None
+
     def _check_exit_pid(self):
-        if self.pid_probe(self.args.exit_with_pid):
+        if self._exit_pid_alive():
             return
-        self.pid_timer.stop()
+        self.stop_watchdog()
         if self.controller is None:
             QApplication.instance().quit()
         else:
@@ -268,8 +296,7 @@ class Launch(QObject):
         self.card.hide()
 
     def shutdown(self):
-        if self.pid_timer is not None:
-            self.pid_timer.stop()
+        self.stop_watchdog()
         if self.controller is not None and not self.controller.quitting:
             self.controller.quit()
         if self.link is not None:
@@ -281,10 +308,13 @@ class Launch(QObject):
 
 
 def positive_pid(value):
-    pid = int(value)
-    if pid <= 0:
-        raise argparse.ArgumentTypeError("PID must be a positive integer")
-    return pid
+    if value.isascii() and value.isdecimal():
+        digits = value.lstrip("0")
+        if 0 < len(digits) <= 10:
+            pid = int(digits)
+            if pid <= 0xFFFFFFFF:
+                return pid
+    raise argparse.ArgumentTypeError("PID must be an ASCII decimal integer from 1 to 4294967295")
 
 
 def parse_args(argv=None):
@@ -297,7 +327,7 @@ def parse_args(argv=None):
     return parser.parse_args(argv)
 
 
-def main(argv=None):
+def main(argv=None, *, pid_probe=None):
     args = parse_args(argv)
     QGuiApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
@@ -323,7 +353,7 @@ def main(argv=None):
         return 0
     if early_error is None:
         setup_logging(config_mod.data_dir(cfg) / "logs")
-    launch = Launch(args)
+    launch = Launch(args, pid_probe=pid_probe)
     try:
         if not launch.start_watchdog():
             return 0
