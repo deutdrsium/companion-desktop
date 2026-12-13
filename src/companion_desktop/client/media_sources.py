@@ -89,8 +89,15 @@ class TimedText:
         elif path.suffix.lower() == ".lrc":
             offset = re.search(r"\[offset:([+-]?\d+)\]", content, re.I)
             offset = int(offset.group(1)) if offset else 0
-            lines = sorted((max(0, _milliseconds(timestamp) - offset), _LRC_TIME.sub("", line).strip())
-                           for line in content.splitlines() for timestamp in _LRC_TIME.findall(line))
+            lines = []
+            for line in content.splitlines():
+                # The capturing group places timestamps at odd indices, alternating with lyrics.
+                parts = _LRC_TIME.split(line)
+                if len(parts) > 1:
+                    text = "".join(parts[::2]).strip()
+                    for timestamp in parts[1::2]:
+                        lines.append((max(0, _milliseconds(timestamp) - offset), text))
+            lines.sort()
             cues = [(start, lines[index + 1][0] if index + 1 < len(lines) else 2**53 - 1, text)
                     for index, (start, text) in enumerate(lines) if text]
         if not cues:
@@ -278,7 +285,12 @@ class LocalPlayer(QObject):
         if (fmt.byteOrder() == fmt.LittleEndian) != (sys.byteorder == "little"):
             samples.byteswap()
         if samples:
-            rms = sqrt(sum(((sample - offset) / scale) ** 2 for sample in samples) / len(samples))
+            if code in ("f", "d"):
+                # Multiplication yields infinity on overflow so the finite check can reject it.
+                energy = sum(sample * sample for sample in samples)
+            else:
+                energy = sum(((sample - offset) / scale) ** 2 for sample in samples)
+            rms = sqrt(energy / len(samples))
             if isfinite(rms):
                 self._level = min(1.0, rms)
                 self._level_at = monotonic()
