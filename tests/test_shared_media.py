@@ -3,6 +3,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 import json
+import struct
 from threading import Event, get_ident
 from time import sleep
 from types import SimpleNamespace
@@ -200,6 +201,30 @@ def test_local_player_uses_video_surface_hint_only_outside_windows(qapp, monkeyp
     monkeypatch.setattr(media_sources.sys, "platform", platform)
     player = LocalPlayer()
     assert player.player.flags == (() if platform == "win32" else (local_qt_player.VideoSurface,))
+
+
+def test_audio_probe_ignores_overflow_and_recovers(qapp, local_qt_player):
+    from PyQt5.QtMultimedia import QAudioBuffer, QAudioFormat
+
+    fmt = QAudioFormat()
+    fmt.setCodec("audio/pcm")
+    fmt.setChannelCount(1)
+    fmt.setSampleRate(48000)
+    fmt.setSampleType(fmt.Float)
+    fmt.setSampleSize(64)
+    fmt.setByteOrder(fmt.LittleEndian)
+    source = LocalPlayer()
+    source.player.play()
+    source._audio(QAudioBuffer(struct.pack("<d", 1e300), fmt))
+    assert source._level is None and source._level_at == 0
+    source._audio(QAudioBuffer(struct.pack("<dd", -0.5, 0.5), fmt))
+    assert source._level == 0.5
+
+
+def test_lrc_repeated_timestamps_preserve_blank_boundaries(tmp_path):
+    path = tmp_path / "chorus.lrc"
+    path.write_text("[offset:100]\n[00:03.10][00:01.10] Chorus \n[00:02.10][00:04.10]\n", encoding="utf-8")
+    assert TimedText.load(path).cues == ((1000, 2000, "Chorus"), (3000, 4000, "Chorus"))
 
 
 def test_local_player_stops_load_timer_when_playback_advances(qapp, local_qt_player, tmp_path):
